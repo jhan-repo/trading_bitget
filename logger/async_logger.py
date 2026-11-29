@@ -7,16 +7,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from pathlib import Path
 from typing import Optional
+
+from logger.daily_file import DEFAULT_RETENTION_DAYS, DailyFileHandler
 
 _queue: asyncio.Queue = asyncio.Queue(maxsize=500)
 _logger = logging.getLogger("trading")
 
 
-def _setup_file_logger(log_file: str, level: str) -> None:
-    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(log_file, encoding="utf-8")
+def _setup_file_logger(log_file: str, level: str,
+                       retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+    # 날짜별 파일(<stem>_YYYY-MM-DD.log) + 보관기간 초과 파일 자동 삭제
+    handler = DailyFileHandler(log_file, retention_days=retention_days)
     handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     )
@@ -56,12 +58,15 @@ def error(msg: str, module: str = "") -> None:
 
 
 async def worker(log_file: str = "logs/trading.log", level: str = "INFO",
-                 db_conn=None) -> None:
+                 db_conn=None,
+                 retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
     """
     별도 asyncio Task로 실행되는 로그 Worker
+    log_file: 기준 경로 — 실제 파일은 날짜가 붙어 <stem>_YYYY-MM-DD.log 로 저장
     db_conn: aiosqlite connection (None이면 DB 저장 생략)
+    retention_days: 이 일수가 지난 날짜별 로그 자동 삭제 (0 이하 = 무기한)
     """
-    _setup_file_logger(log_file, level)
+    _setup_file_logger(log_file, level, retention_days)
     _logger.info("Logger worker started")
 
     while True:

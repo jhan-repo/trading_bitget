@@ -139,7 +139,7 @@ Bitget API Key를 다시 입력 → 새 암호화 비밀번호로 저장
 | 엔진 프로세스 | 별도 | 별도 |
 | 설정 파일 | `config/settings.live.yaml` | `config/settings.demo.yaml` |
 | DB | `data/trading_live.db` | `data/trading_demo.db` |
-| 엔진 로그 | `logs/trading_live.log` | `logs/trading_demo.log` |
+| 엔진 로그 | `logs/trading_live_YYYY-MM-DD.log` | `logs/trading_demo_YYYY-MM-DD.log` |
 | Streamlit UI | http://localhost:8501 | http://localhost:8502 |
 | API 키 슬롯 | 실운영 API (실계정 키) | 데모 API (Demo 키) |
 
@@ -230,7 +230,7 @@ trading_bitget/
 │   └── launcher.py                  # tkinter EXE 런처
 ├── docs/                            # 상세 문서 (architecture, strategy, DB 등)
 ├── data/                            # SQLite DB, 암호화 API 키
-└── logs/                            # 로그 파일
+└── logs/                            # 날짜별 로그 파일 (90일 지나면 자동 삭제)
 ```
 
 ---

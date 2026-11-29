@@ -83,3 +83,16 @@
 | `telegram.chat_id` | `""` | Chat ID (화이트리스트) |
 | `telegram.notify_level` | `all` | `all` / `major` / `error` |
 | `telegram.report_interval_min` | `60` | 주기 보고 간격 (분) |
+
+## 로그 설정
+
+| 키 | 기본값 | 설명 |
+|----|--------|------|
+| `logging.level` | `INFO` | 로그 레벨 |
+| `logging.db_log` | `true` | DB(`app_logs`)에도 저장 |
+| `logging.retention_days` | `90` | 날짜별 로그 보관 일수. 초과분은 자동 삭제 (0 이하 = 무기한) |
+
+- 로그는 **매일 날짜별 파일**로 저장됩니다: `logs/trading_<profile>_YYYY-MM-DD.log` (자정에 자동 전환)
+- Streamlit 로그도 동일: `logs/streamlit_<profile>_YYYY-MM-DD.log`
+- 엔진 시작 시와 날짜 전환 시 `retention_days` 가 지난 파일을 자동 삭제합니다 (파일명의 날짜 기준).
+- `logging.file` 은 기준 경로일 뿐이며 프로필이 고정합니다 (날짜는 자동으로 붙음).

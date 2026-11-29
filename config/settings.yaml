@@ -28,6 +28,7 @@ logging:
   db_log: true
   file: logs/trading.log
   level: INFO
+  retention_days: 90
 risk:
   max_loss_pct: 0.3
   max_reversal_per_day: 3

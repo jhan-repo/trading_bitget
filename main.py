@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from utils import instance as inst  # noqa: E402
+from logger.daily_file import DEFAULT_RETENTION_DAYS, prepare_dated_file  # noqa: E402
 
 PROFILE: str = inst.resolve_profile(sys.argv[1:])
 os.environ["TRADING_PROFILE"] = PROFILE          # 자식(Streamlit)·하위 모듈이 참조
@@ -42,6 +43,9 @@ cfg = _load_cfg()
 UI_PORT: int = inst.ui_port(PROFILE)
 LOG_LEVEL: str = cfg.get("logging", {}).get("level", "INFO")
 LOG_FILE: str = cfg.get("logging", {}).get("file", inst.log_path(PROFILE))
+LOG_RETENTION_DAYS: int = int(
+    cfg.get("logging", {}).get("retention_days", DEFAULT_RETENTION_DAYS)
+)
 
 # Windows 파이프/로그 한글 깨짐 방지
 if hasattr(sys.stdout, "reconfigure"):
@@ -74,8 +78,9 @@ def start_streamlit() -> Optional[subprocess.Popen]:
         return None
 
     Path("logs").mkdir(parents=True, exist_ok=True)
-    log_path = inst.streamlit_log_path(PROFILE)
-    log_file = open(log_path, "w", encoding="utf-8")
+    # 날짜별 파일(streamlit_<profile>_YYYY-MM-DD.log, append) + 보관기간 초과 파일 삭제
+    log_path = prepare_dated_file(inst.streamlit_log_path(PROFILE), LOG_RETENTION_DAYS)
+    log_file = open(log_path, "a", encoding="utf-8")
 
     # Streamlit 은 이 프로필 전용 인스턴스 — 설정/DB/상태 파일을 프로필 기준으로 읽는다
     child_env = os.environ.copy()
@@ -371,7 +376,11 @@ async def engine_main() -> None:
         asyncio.create_task(strategy.start(), name="strategy"),
         asyncio.create_task(ws.start(), name="ws"),
         asyncio.create_task(
-            log_worker(LOG_FILE, LOG_LEVEL, await db.get_conn()), name="log"
+            log_worker(
+                LOG_FILE, LOG_LEVEL, await db.get_conn(),
+                retention_days=LOG_RETENTION_DAYS,
+            ),
+            name="log",
         ),
     ]
     if tg["enabled"]:
