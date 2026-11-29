@@ -15,7 +15,7 @@ st.title(f"📊 실시간 대시보드 · {inst.badge(PROFILE)}")
 from ui.state import get_state, update_state
 
 # ── 제어 버튼 ─────────────────────────────────────────────────────────────────
-col_b1, col_b2, col_b3, col_b4 = st.columns([1, 1, 1, 3])
+col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns([1, 1, 1, 1, 1])
 with col_b1:
     if st.button("⏸ 정지", use_container_width=True):
         update_state(cmd_pause=True)
@@ -25,8 +25,40 @@ with col_b2:
         update_state(cmd_resume=True)
         st.toast("재개 명령 전송")
 with col_b3:
+    if st.button("🟢 롱 강제청산", use_container_width=True):
+        st.session_state["confirm_close_long"] = True
+        st.session_state.pop("confirm_close", None)
+        st.session_state.pop("confirm_close_short", None)
+with col_b4:
+    if st.button("🔴 숏 강제청산", use_container_width=True):
+        st.session_state["confirm_close_short"] = True
+        st.session_state.pop("confirm_close", None)
+        st.session_state.pop("confirm_close_long", None)
+with col_b5:
     if st.button("🚨 전체 청산", use_container_width=True, type="primary"):
         st.session_state["confirm_close"] = True
+        st.session_state.pop("confirm_close_long", None)
+        st.session_state.pop("confirm_close_short", None)
+
+if st.session_state.get("confirm_close_long"):
+    st.warning("⚠️ 롱 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
+    c1, c2 = st.columns(2)
+    if c1.button("확인 (롱 청산)", type="primary"):
+        update_state(cmd_close_long=True)
+        st.session_state["confirm_close_long"] = False
+        st.toast("롱 강제청산 명령 전송")
+    if c2.button("취소", key="cancel_close_long"):
+        st.session_state["confirm_close_long"] = False
+
+if st.session_state.get("confirm_close_short"):
+    st.warning("⚠️ 숏 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
+    c1, c2 = st.columns(2)
+    if c1.button("확인 (숏 청산)", type="primary"):
+        update_state(cmd_close_short=True)
+        st.session_state["confirm_close_short"] = False
+        st.toast("숏 강제청산 명령 전송")
+    if c2.button("취소", key="cancel_close_short"):
+        st.session_state["confirm_close_short"] = False
 
 if st.session_state.get("confirm_close"):
     st.warning("⚠️ 전체 포지션을 청산합니다. 정말 실행하시겠습니까?")
@@ -35,7 +67,7 @@ if st.session_state.get("confirm_close"):
         update_state(cmd_close_all=True, cmd_close_all_confirmed=True)
         st.session_state["confirm_close"] = False
         st.toast("전체 청산 명령 전송")
-    if c2.button("취소"):
+    if c2.button("취소", key="cancel_close_all"):
         st.session_state["confirm_close"] = False
 
 _ctrl = get_state()

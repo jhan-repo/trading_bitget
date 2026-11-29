@@ -150,6 +150,9 @@ class SharedState:
     paper_mode: bool = False
 
     # UI → 엔진 명령
-    cmd_stop: bool = False
+    cmd_pause: bool = False
+    cmd_resume: bool = False
     cmd_close_all: bool = False
+    cmd_close_long: bool = False   # 롱만 시장가 강제 청산
+    cmd_close_short: bool = False  # 숏만 시장가 강제 청산
 ```

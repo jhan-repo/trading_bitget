@@ -108,6 +108,8 @@ class SharedState:
     cmd_resume: bool = False
     cmd_close_all: bool = False
     cmd_close_all_confirmed: bool = False
+    cmd_close_long: bool = False        # 롱만 시장가 강제 청산
+    cmd_close_short: bool = False       # 숏만 시장가 강제 청산
     cmd_start_long: bool = False
     cmd_start_short: bool = False
     cmd_first_entry_usdt: float = 0.0   # 시작 명령과 함께 오는 첫 진입 금액(USDT). 0 = 지정 없음
@@ -130,6 +132,7 @@ _lock = threading.Lock()
 #           update_state(cmd_*) 는 명령 파일로 전달한다.
 _CMD_KEYS = (
     "cmd_pause", "cmd_resume", "cmd_close_all", "cmd_close_all_confirmed",
+    "cmd_close_long", "cmd_close_short",
     "cmd_start_long", "cmd_start_short",
 )
 _CMD_VALUE_KEYS = ("cmd_first_entry_usdt",)   # 값을 싣는 명령 (0 이하는 무시)

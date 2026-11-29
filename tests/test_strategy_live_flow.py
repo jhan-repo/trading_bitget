@@ -362,6 +362,47 @@ def test_auto_reentry_off_waits_after_basket_close(env) -> None:
     asyncio.run(scenario())
 
 
+def test_force_close_long_from_dashboard(env) -> None:
+    """대시보드 롱 강제청산 → 시장가 청산 후 대기 상태(자동 재진입 없음)."""
+    async def scenario() -> None:
+        await db.init(str(env / "t_force.db"))
+        rest = FakeRest()
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            shared.update_state(cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            open_count = sum(1 for c in rest.calls if c["trade"] == "open")
+
+            shared.update_state(cmd_close_long=True)
+            await _wait_for(lambda: any(c["trade"] == "close" and c["hold"] == "long"
+                                        for c in rest.calls))
+            await _wait_for(lambda: strat._awaiting_entry)
+            assert rest.pos["long"][0] == 0.0
+            assert sum(1 for c in rest.calls if c["trade"] == "open") == open_count
+            assert shared.get_state().awaiting_entry is True
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_force_close_command_travels_over_ui_bridge(tmp_path, monkeypatch) -> None:
+    from utils import instance
+    monkeypatch.setenv("TRADING_ROLE", "ui")
+    monkeypatch.setenv("TRADING_PROFILE", "demo")
+    path = tmp_path / "cmd_force.json"
+    monkeypatch.setattr(instance, "cmd_file", lambda profile: path)
+    shared.update_state(cmd_close_short=True)
+    import json
+    assert json.loads(path.read_text()) == {"cmd_close_short": True}
+
+
 def test_first_entry_amount_too_small_is_rejected(env) -> None:
     async def scenario() -> None:
         await db.init(str(env / "t5.db"))

@@ -139,6 +139,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._sync_busy: bool = False
         self._basket_open: bool = False
         self._cycling: bool = False          # 바스켓 청산/재시작 진행 중 (재진입 방지)
+        self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
         self._last_fill_ts: float = 0.0
         self._bg_tasks: set = set()
 
@@ -311,6 +312,15 @@ class GridMartingaleStrategy(BaseStrategy):
             shared.update_state(cmd_close_all=False, cmd_close_all_confirmed=False)
             async_logger.warning(f"[{self.symbol}] 전체 포지션 시장가 청산 요청", "Strategy01")
             await self._execute_basket_close("manual", restart=False)
+            return
+
+        if st.cmd_close_long:
+            shared.update_state(cmd_close_long=False)
+            await self._force_close_side("long")
+            return
+        if st.cmd_close_short:
+            shared.update_state(cmd_close_short=False)
+            await self._force_close_side("short")
             return
 
         if self._awaiting_entry and not self._cycling:
@@ -657,8 +667,8 @@ class GridMartingaleStrategy(BaseStrategy):
         # 거래소 포지션 확인은 반영 지연을 피해 잠시 뒤에 한다
         self._spawn(self._delayed_sync())
 
-        # 포지션이 모두 정리됐다면 새 사이클
-        if trade_side == "close":
+        # 포지션이 모두 정리됐다면 새 사이클 (수동 강제청산은 자동 재진입하지 않음)
+        if trade_side == "close" and not self._suppress_auto_cycle:
             await self._maybe_start_new_cycle()
 
     def _spawn(self, coro: Any) -> None:
@@ -875,6 +885,45 @@ class GridMartingaleStrategy(BaseStrategy):
                 "Strategy01",
             )
             await self._close_side(side, qty, price)
+
+    async def _force_close_side(self, side: str) -> None:
+        """대시보드 강제청산 — 해당 방향 미체결 취소 후 전량 시장가 청산.
+
+        반대 방향이 남아 있으면 그 포지션만 유지하고, 양쪽이 모두 비면
+        전체 수동 청산과 같이 대기 상태로 돌아가며 자동 재진입하지 않는다.
+        """
+        if side not in ("long", "short") or not self._tracker or not self._order_mgr:
+            return
+        if self._cycling or self._awaiting_entry:
+            async_logger.info(
+                f"[{self.symbol}] {side} 강제청산 무시 (cycling={self._cycling} awaiting={self._awaiting_entry})",
+                "Strategy01",
+            )
+            return
+        qty = self._tracker.long_qty if side == "long" else self._tracker.short_qty
+        if qty <= 0:
+            async_logger.info(f"[{self.symbol}] {side} 강제청산 요청이지만 포지션 없음", "Strategy01")
+            return
+        oid = self._pending.get(side, "")
+        if oid:
+            try:
+                await self._order_mgr.cancel(oid)
+            except Exception as exc:
+                async_logger.warning(f"[{self.symbol}] {side} 미체결 취소 실패: {exc}", "Strategy01")
+            self._pending[side] = ""
+        price = self._last_ticker_price or (
+            self._tracker.long_avg_price if side == "long" else self._tracker.short_avg_price
+        )
+        async_logger.warning(
+            f"[{self.symbol}] {side} 강제 청산 요청 qty={qty}", "Strategy01",
+        )
+        self._suppress_auto_cycle = True
+        try:
+            await self._close_side(side, qty, price)
+            if self._tracker.is_flat:
+                await self._execute_basket_close("manual", restart=False)
+        finally:
+            self._suppress_auto_cycle = False
 
     async def _close_side(self, side: str, qty: float, price: float) -> None:
         """한 방향을 시장가로 청산한다 (거래소 체결값으로 정산)."""
