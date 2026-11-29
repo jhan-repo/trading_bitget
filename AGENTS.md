@@ -52,5 +52,5 @@ trading_bitget/
 2. `core/data/` — 과거 OHLCV 수집·SQLite 저장
 3. `backtest/` — 전략 시뮬레이션·성능 지표
 4. `strategies/strategy_01_*/` — 자동매매 엔진
-5. paper_mode 플래그 — 모의매매 검증
+5. 데모 인스턴스(데모 API 키)로 실주문 검증 — 모의매매 모드 없음, 항상 실제 Bitget 요청 (시작 시 API 키 읽기/쓰기 권한 확인)
 6. `ui/` + `notifier/` — Streamlit 대시보드·텔레그램

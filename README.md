@@ -1,8 +1,8 @@
 # 📈 Bitget 매매 봇
 
-Bitget UTA WebSocket 기반 **그리드 + 마틴게일 양방향(Long+Short) 자동매매** 프로그램.
+Bitget UTA WebSocket 기반 **그리드 + 마틴게일 추세 추종 자동매매** 프로그램.
 
-> **⚠️ 중요**: 처음에는 반드시 `paper_mode: true`(모의매매)로 충분히 테스트한 뒤 실거래로 전환하세요.
+> **⚠️ 중요**: 모의매매 모드는 없습니다. 실운영·데모 모두 **실제 Bitget API 로 주문**하며, 체결가·수수료·포지션은 거래소 값을 그대로 씁니다. 처음에는 **데모 인스턴스(데모 API 키)** 로 충분히 테스트한 뒤 실운영으로 가세요. 시작할 때 API 키가 **읽기 전용이면 시작하지 않고** 오류를 표시합니다(선물 주문 쓰기 권한 필요).
 
 ---
 
@@ -12,11 +12,11 @@ Bitget UTA WebSocket 기반 **그리드 + 마틴게일 양방향(Long+Short) 자
 |------|------|
 | ⚡ WebSocket 실시간 | Bitget ticker/kline/order 채널 (200ms 이하) |
 | 📐 그리드 + 마틴게일 | 미실현 손실률 기반 추가 진입, 마틴게일 랏 배수 |
-| 🔄 양방향 동시 보유 | `hedge_mode` 롱·숏 동시 포지션 |
+| 🧭 추세 기반 첫 진입 | 방향판단 TF 추세를 감지해 롱/숏 한 방향 먼저 진입 |
 | 💰 Maker 수수료 절감 | `post_only` 지정가 주문 → 0.02% (Taker 0.06% 대비 70% 절감) |
 | 📊 Streamlit UI | 실시간 대시보드, 설정, 백테스트, 통계 (브라우저) |
 | 📱 텔레그램 알림 | 체결·익절·손절 푸시 알림 + 명령어 조회 |
-| 🧪 모의매매 | `paper_mode` 플래그로 실거래 없이 검증 |
+| 🧪 데모 거래 | Bitget 데모 API 키로 실제 데모 계정에 주문 (수수료·체결내역 정확) |
 | 🔬 백테스트 | 과거 OHLCV로 전략 시뮬레이션 및 성과 측정 |
 | 🔑 API 키 보안 | AES-256-GCM 암호화 저장 |
 | 📦 EXE 배포 | PyInstaller 단일 실행파일 (Windows) |
@@ -165,8 +165,6 @@ trading:
   symbol: "TQQQ"          # 거래 종목
   leverage: 10            # 레버리지
   investment_usdt: 100.0  # 투자금 (USDT)
-  paper_mode: true        # ← 처음엔 true (모의매매)
-
 grid:
   initial_lot: 0.01       # 최초 진입 랏
   lot_multiplier: 1.2     # 마틴게일 배수
@@ -197,7 +195,7 @@ trading_bitget/
 │   │   └── historical.py            # 과거 OHLCV 수집
 │   ├── order/
 │   │   ├── position_tracker.py      # 포지션 추적
-│   │   ├── order_manager.py         # 주문 실행 (실거래/모의)
+│   │   ├── order_manager.py         # 주문 실행 (실주문 + 거래소 체결값 확인)
 │   │   └── limit_order_grid.py      # 지정가 그리드 관리
 │   └── risk/
 │       └── risk_manager.py          # 리스크 한도 체크
@@ -240,7 +238,7 @@ trading_bitget/
 ## 전략 개요 — 그리드 + 마틴게일 양매매
 
 ```
-초기 진입: 롱 + 숏 동시 (hedge_mode)
+초기 진입: 대시보드에서 롱/숏 한 방향 선택
            ↓
      실시간 가격 감시 (WebSocket ticker)
            ↓
@@ -248,7 +246,7 @@ trading_bitget/
     YES → 추가 진입 (Martingale lot × 배수, post_only 지정가)
            ↓
   합산 P&L ≥ basket_tp(5%)?
-    YES → 전체 청산 → 새 사이클 시작
+    YES → 전체 청산 → 방향판단 TF 추세로 자동 재진입
            ↓
   추세 전환 감지 (3단계)?
     WARNING  → 감시 강화
@@ -309,7 +307,7 @@ BitgetBot/                    ← dist/BitgetBot/ 폴더 전체
 ├── BitgetBot.exe             # 실행 파일 (더블클릭)
 ├── _internal/                # 런타임 라이브러리 (삭제 금지)
 ├── config/
-│   └── settings.yaml         # 기본 설정 (paper_mode: true 권장)
+│   └── settings.yaml         # 기본 설정
 └── ...
 ```
 
@@ -325,7 +323,7 @@ BitgetBot/                    ← dist/BitgetBot/ 폴더 전체
 
 ### 4. 배포 시 권장 사항
 
-- `config/settings.yaml`의 `paper_mode: true`로 전달 → 모의매매부터 테스트
+- 처음에는 **데모 인스턴스(데모 API 키)** 로 테스트하도록 안내 (모의매매 모드는 없음 — 데모도 실제 Bitget 데모 서버에 주문)
 - API 키는 배포물에 포함하지 않음 (각 사용자가 첫 실행 시 직접 입력)
 - Windows Defender / SmartScreen이 처음 실행을 막을 수 있음 → “추가 정보 → 실행”으로 허용
 - 상세: [`docs/deployment.md`](docs/deployment.md)

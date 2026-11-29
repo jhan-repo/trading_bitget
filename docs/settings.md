@@ -25,7 +25,8 @@
 | `trading.leverage` | `10` | 레버리지 배수 |
 | `trading.margin_mode` | `isolated` | `isolated` / `cross` |
 | `trading.initial_direction` | `long` | 첫 진입 방향 `long` / `short` |
-| `trading.paper_mode` | `false` | 모의매매 모드 |
+| ~~`trading.paper_mode`~~ | — | 폐지됨. 항상 실제 Bitget(실운영/데모)으로 주문 |
+| `grid.trail_activate_pct` | `0.003` | 따라가는 스탑 가동 최소 수익(평균가 대비). 0이면 즉시 가동 |
 
 ## 타임프레임 설정
 

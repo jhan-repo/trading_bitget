@@ -15,7 +15,6 @@ from utils import instance as inst
 
 PROFILE = inst.env_profile() or inst.PROFILE_LIVE
 
-st.set_page_config(page_title="통계", page_icon="📈", layout="wide")
 st.title("📈 거래 통계")
 st.caption(f"{inst.badge(PROFILE)} 인스턴스 전용 DB (`{inst.db_path(PROFILE)}`)")
 

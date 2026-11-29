@@ -13,11 +13,10 @@ from logger import async_logger
 
 class BasketManager:
     def __init__(self, symbol: str, basket_tp: float = 0.05,
-                 basket_sl: float = 0.0, paper_mode: bool = True):
+                 basket_sl: float = 0.0):
         self.symbol = symbol
         self.basket_tp = basket_tp    # 익절 목표 (합산 수익률)
         self.basket_sl = basket_sl    # 바스켓 손절 (0=비활성)
-        self.paper_mode = paper_mode
 
         self.basket_id: int = 0
         self.start_at: int = 0
@@ -39,9 +38,7 @@ class BasketManager:
         self.maker_fee = 0.0
         self.taker_fee = 0.0
 
-        self.basket_id = await db.open_basket(
-            self.symbol, self.start_at, self.paper_mode
-        )
+        self.basket_id = await db.open_basket(self.symbol, self.start_at)
         async_logger.info(
             f"[{self.symbol}] 바스켓 #{self.basket_id} 시작", "BasketManager"
         )
@@ -81,6 +78,15 @@ class BasketManager:
             self.long_entries += 1
         else:
             self.short_entries += 1
+
+    def record_realized(self, pnl: float, fee: float, is_maker: bool) -> None:
+        """부분·전량 청산의 가격 손익과 청산 수수료. 진입 횟수는 올리지 않는다."""
+        self.realized_pnl += pnl
+        self.total_fee += fee
+        if is_maker:
+            self.maker_fee += fee
+        else:
+            self.taker_fee += fee
 
     def should_take_profit(self, basket_pnl: float) -> bool:
         if self._investment <= 0:

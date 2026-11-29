@@ -15,6 +15,72 @@ from backtest.metrics import calc_metrics
 from logger import async_logger
 
 
+def _utc_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _span_text(span: Dict[str, Any]) -> str:
+    return (
+        f"{span['symbol']} {span['interval']} "
+        f"{_utc_date(int(span['min_ts']))} ~ {_utc_date(int(span['max_ts']))} "
+        f"({int(span['count'])}봉)"
+    )
+
+
+def assess_coverage(
+    symbol: str,
+    interval: str,
+    start_ms: int,
+    end_ms: int,
+    spans: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    요청 기간과 저장된 봉 구간을 비교한다.
+    can_run 이 False 이면 백테스트를 돌리지 않고 message 를 보여 준다.
+    """
+    if not spans:
+        return {
+            "can_run": False,
+            "level": "warning",
+            "message": "저장된 과거 봉이 없습니다. 백테스트에 사용할 데이터가 없습니다.",
+        }
+
+    span = next(
+        (s for s in spans if s["symbol"] == symbol and s["interval"] == interval),
+        None,
+    )
+    if span is None:
+        stored = ", ".join(_span_text(s) for s in spans)
+        return {
+            "can_run": False,
+            "level": "warning",
+            "message": f"{symbol} {interval} 봉이 없습니다. 저장된 구간: {stored}",
+        }
+
+    stored = _span_text(span)
+    if int(span["max_ts"]) < start_ms or int(span["min_ts"]) > end_ms:
+        return {
+            "can_run": False,
+            "level": "warning",
+            "message": (
+                f"{stored}만 있습니다. "
+                f"요청한 {_utc_date(start_ms)} ~ {_utc_date(end_ms)}에는 봉이 없습니다."
+            ),
+        }
+
+    if int(span["min_ts"]) > start_ms or int(span["max_ts"]) < end_ms:
+        return {
+            "can_run": True,
+            "level": "info",
+            "message": (
+                f"저장된 구간은 {stored}입니다. "
+                f"요청 기간({_utc_date(start_ms)} ~ {_utc_date(end_ms)})과 겹치는 봉만 사용합니다."
+            ),
+        }
+
+    return {"can_run": True, "level": "info", "message": ""}
+
+
 class BacktestEngine:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
@@ -51,13 +117,28 @@ class BacktestEngine:
         candles = await self._load_candles(start_dt, end_dt, rest)
         if not candles:
             async_logger.warning("백테스트 데이터 없음", "Backtest")
-            return {}
+            return {"status": "no_data", "candle_count": 0}
 
         # 전략 시뮬레이션
         await self._simulate(candles)
 
         # 성과 지표 계산
         result = calc_metrics(self._baskets, self.investment)
+        if not result:
+            async_logger.warning(
+                f"백테스트 청산 없음: 봉={len(candles)}",
+                "Backtest",
+            )
+            return {
+                "status": "no_baskets",
+                "candle_count": len(candles),
+                "data_start": int(candles[0]["ts"]),
+                "data_end": int(candles[-1]["ts"]),
+            }
+        result["status"] = "ok"
+        result["candle_count"] = len(candles)
+        result["data_start"] = int(candles[0]["ts"])
+        result["data_end"] = int(candles[-1]["ts"])
         async_logger.info(
             f"백테스트 완료: 바스켓={result.get('total_baskets',0)} "
             f"순수익={result.get('total_net_pnl',0):.2f} USDT "

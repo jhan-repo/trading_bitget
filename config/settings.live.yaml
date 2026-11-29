@@ -8,16 +8,20 @@ database:
   path: data/trading_live.db
 grid:
   base_interval: 0.06
-  basket_sl: 0.0
+  basket_sl: 0.15
   basket_tp: 0.05
   expand_interval: true
   expand_ratio: 1.1
   expand_start: 6
   initial_lot: 0.01
   lot_multiplier: 1.2
-  max_entries_per_side: 99
-  spread_stop_threshold: 80
-  stop_reverse_on_trend: false
+  max_entries_per_side: 8
+  profit_trail: true
+  stop_reverse_on_trend: true
+  trail_keep_large: 0.75
+  trail_keep_small: 0.6667
+  trail_large_profit_pct: 0.01
+  trail_activate_pct: 0.003
   use_long: true
   use_short: true
 logging:
@@ -27,7 +31,6 @@ logging:
 risk:
   max_loss_pct: 0.3
   max_reversal_per_day: 3
-  min_price_gap_ticks: 1
   volatility_pause: false
   volatility_threshold: 0.05
 strategy:
@@ -37,17 +40,14 @@ telegram:
   chat_id: ''
   enabled: false
   notify_level: all
-  report_interval_min: 60
 timeframe:
   direction_tf: 15m
   entry_tf: 1m
 trading:
-  initial_direction: long
   instrument_type: futures
   investment_usdt: 100.0
   leverage: 10
   margin_mode: isolated
-  paper_mode: true
   symbol: TQQQ
 trend:
   confirm_bars: 3

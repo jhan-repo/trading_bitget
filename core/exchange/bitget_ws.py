@@ -9,6 +9,8 @@ from typing import Callable, Awaitable, Optional, List, Dict, Any
 
 import ccxt.pro as ccxtpro
 
+from core.exchange.order_norm import normalize_order
+
 # 콜백 타입 정의
 TickerCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 KlineCallback = Callable[[str, List[Dict]], Awaitable[None]]  # interval, candles
@@ -36,6 +38,7 @@ class BitgetWS:
         self._demo = demo
 
         self._symbol: str = ""
+        self._uta: bool = False
         self._timeframes: List[str] = []
         self._ticker_cb: Optional[TickerCallback] = None
         self._kline_cbs: Dict[str, KlineCallback] = {}   # interval → callback
@@ -48,6 +51,10 @@ class BitgetWS:
 
     def set_symbol(self, symbol: str) -> None:
         self._symbol = symbol
+
+    def set_uta(self, uta: bool) -> None:
+        """UTA 계정이면 주문 채널을 UTA(v3) 로 구독한다."""
+        self._uta = bool(uta)
 
     def on_ticker(self, cb: TickerCallback) -> None:
         self._ticker_cb = cb
@@ -130,7 +137,8 @@ class BitgetWS:
         from utils.bitget_env_check import is_env_mismatch_error, mismatch_help
         while self._running:
             try:
-                orders = await self._exchange.watch_orders(self._symbol)
+                params = {"uta": True} if self._uta else {}
+                orders = await self._exchange.watch_orders(self._symbol, params=params)
                 if self._order_cb and orders:
                     normalized = [self._norm_order(o) for o in orders]
                     await self._order_cb(normalized)
@@ -147,27 +155,5 @@ class BitgetWS:
 
     @staticmethod
     def _norm_order(o: Dict) -> Dict[str, Any]:
-        info = o.get("info", {})
-        fee_list = info.get("feeDetail", [{}])
-        fee_val = float((fee_list[0] if fee_list else {}).get("fee", 0) or 0)
-        tif = o.get("timeInForce", "gtc").lower()
-        return {
-            "order_id": o.get("id", ""),
-            "client_oid": o.get("clientOrderId", ""),
-            "symbol": o.get("symbol", ""),
-            "side": o.get("side", ""),
-            "hold_side": info.get("holdSide", ""),
-            "trade_side": info.get("tradeSide", ""),
-            "order_type": o.get("type", ""),
-            "tif": tif,
-            "is_maker": tif in ("post_only", "limit"),
-            "price": float(o.get("price") or 0),
-            "qty": float(o.get("amount") or 0),
-            "avg_price": float(o.get("average") or 0),
-            "cum_exec_qty": float(o.get("filled") or 0),
-            "status": o.get("status", ""),
-            "fee": abs(fee_val),
-            "fee_coin": "USDT",
-            "created_at": int(o.get("timestamp") or 0),
-            "updated_at": int(o.get("lastUpdateTimestamp") or 0),
-        }
+        """WS 주문 이벤트 정규화. 체결 확정값(수량·평균가·수수료)은 전략이 REST 로 재확인한다."""
+        return normalize_order(o)

@@ -6,3 +6,36 @@
 2026-11-29 18:56:54,803 [INFO] trading: [OrderManager] [BTC/USDT:USDT] LONG open qty=0.01 price=market [paper]
 2026-11-29 18:56:54,803 [INFO] trading: [OrderManager] [BTC/USDT:USDT] SHORT open qty=0.01 price=market [paper]
 2026-11-29 18:56:54,804 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 최초 양방향 진입 lot=0.01
+2026-11-29 20:54:46,937 [INFO] trading: Logger worker started
+2026-11-29 20:54:46,937 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 20:54:46,941 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 20:54:46,942 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #2 시작
+2026-11-29 20:54:46,943 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 시작 paper=True leverage=10x lot=0.01 interval=6.0%
+2026-11-29 20:54:46,943 [INFO] trading: [OrderManager] [BTC/USDT:USDT] LONG open qty=0.01 price=market [paper]
+2026-11-29 20:54:46,944 [INFO] trading: [OrderManager] [BTC/USDT:USDT] SHORT open qty=0.01 price=market [paper]
+2026-11-29 20:54:46,944 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 최초 양방향 진입 lot=0.01
+2026-11-29 21:53:12,031 [INFO] trading: Logger worker started
+2026-11-29 21:53:12,032 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 21:53:12,034 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 21:53:12,035 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #3 시작
+2026-11-29 21:53:12,036 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 준비 paper=True leverage=1x lot=0.01 interval=6.0% — 대시보드에서 첫 진입 방향을 고르면 진입합니다
+2026-11-29 22:05:02,111 [INFO] trading: Logger worker started
+2026-11-29 22:05:02,111 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 22:05:02,114 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 22:05:02,115 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #4 시작
+2026-11-29 22:05:02,115 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 준비 paper=True leverage=1x lot=0.01 interval=6.0% — 대시보드에서 첫 진입 방향을 고르면 진입합니다
+2026-11-29 22:11:15,682 [INFO] trading: Logger worker started
+2026-11-29 22:11:15,682 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 22:11:15,685 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 22:11:15,686 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #5 시작
+2026-11-29 22:11:15,687 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 준비 paper=True leverage=1x lot=0.01 interval=6.0% — 대시보드에서 첫 진입 방향을 고르면 진입합니다
+2026-11-29 22:12:53,497 [INFO] trading: Logger worker started
+2026-11-29 22:12:53,498 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 22:12:53,500 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 22:12:53,500 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #6 시작
+2026-11-29 22:12:53,501 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 준비 paper=True leverage=1x lot=0.01 interval=6.0% — 대시보드에서 첫 진입 방향을 고르면 진입합니다
+2026-11-29 22:24:47,744 [INFO] trading: [OrderManager] [BTC/USDT:USDT] LONG open qty=0.01 price=59676.9 [paper]
+2026-11-29 22:24:47,745 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 최초 진입 방향=long 열린방향=long lot=0.01
+2026-11-29 22:25:05,757 [INFO] trading: [Strategy01] [BTC/USDT:USDT] long 스탑 59724.6739 (평균 59676.9000, 고점 59742.9000, 잠금 65.00%, 본전 59724.6739)
+2026-11-29 22:25:07,570 [INFO] trading: [Strategy01] [BTC/USDT:USDT] long 스탑 체결 가격=59674.8000 스탑=59724.6743
+2026-11-29 22:25:07,571 [INFO] trading: [OrderManager] [BTC/USDT:USDT] LONG close qty=0.01 price=59674.8 [paper]

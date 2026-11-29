@@ -38,25 +38,56 @@ class PositionTracker:
         self.basket_id: int = 0
 
     def update_from_exchange(self, positions: list) -> None:
-        """REST API 포지션 조회 결과로 초기화"""
-        for p in positions:
-            if p["side"] == "long":
-                self.long_qty = p["qty"]
-                self.long_avg_price = p["avg_price"]
-                self.long_liq_price = p["liq_price"]
-                self.long_margin = p["margin"]
-            elif p["side"] == "short":
-                self.short_qty = p["qty"]
-                self.short_avg_price = p["avg_price"]
-                self.short_liq_price = p["liq_price"]
-                self.short_margin = p["margin"]
+        """REST 포지션 조회 결과(거래소가 기준)로 양쪽 포지션을 통째로 맞춘다.
+
+        조회 결과에 없는 방향은 청산된 것이므로 0 으로 되돌린다.
+        추가 진입 횟수(entries)는 거래소가 모르는 값이라 로컬 값을 유지하되,
+        포지션이 있는데 0 이면 1 로 보정한다 (재시작 후 기존 포지션 인수).
+        """
+        by_side = {p["side"]: p for p in positions if p.get("side") in ("long", "short")}
+
+        lp = by_side.get("long")
+        if lp:
+            self.long_qty = lp["qty"]
+            self.long_avg_price = lp["avg_price"]
+            self.long_liq_price = lp["liq_price"]
+            self.long_margin = lp["margin"]
+            if self.long_entries == 0:
+                self.long_entries = 1
+        else:
+            self.long_qty = 0.0
+            self.long_avg_price = 0.0
+            self.long_liq_price = 0.0
+            self.long_margin = 0.0
+            self.long_entries = 0
+
+        sp = by_side.get("short")
+        if sp:
+            self.short_qty = sp["qty"]
+            self.short_avg_price = sp["avg_price"]
+            self.short_liq_price = sp["liq_price"]
+            self.short_margin = sp["margin"]
+            if self.short_entries == 0:
+                self.short_entries = 1
+        else:
+            self.short_qty = 0.0
+            self.short_avg_price = 0.0
+            self.short_liq_price = 0.0
+            self.short_margin = 0.0
+            self.short_entries = 0
+
+    @property
+    def is_flat(self) -> bool:
+        return self.long_qty <= 0 and self.short_qty <= 0
 
     def on_order_filled(self, order: Dict[str, Any]) -> None:
-        """주문 체결 시 포지션 평균가 업데이트"""
+        """주문 체결 시 포지션 평균가 업데이트 (체결된 수량만 반영)"""
         side = order.get("hold_side", "")
         trade_side = order.get("trade_side", "open")
         price = float(order.get("avg_price") or order.get("price") or 0)
-        qty = float(order.get("cum_exec_qty") or order.get("qty") or 0)
+        qty = float(order.get("cum_exec_qty") or 0)
+        if qty <= 0:
+            return
 
         if side == "long":
             if trade_side == "open":

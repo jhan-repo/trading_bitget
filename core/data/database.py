@@ -163,6 +163,32 @@ async def fetch_candles(symbol: str, interval: str,
     return [dict(r) for r in rows]
 
 
+async def candle_coverage(
+    symbol: Optional[str] = None,
+    interval: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """종목·타임프레임별 저장된 봉 구간. {symbol, interval, count, min_ts, max_ts}"""
+    conn = await get_conn()
+    sql = (
+        "SELECT symbol, interval, COUNT(*) AS count, "
+        "MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM candles"
+    )
+    where: List[str] = []
+    params: List[Any] = []
+    if symbol:
+        where.append("symbol=?")
+        params.append(symbol)
+    if interval:
+        where.append("interval=?")
+        params.append(interval)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " GROUP BY symbol, interval ORDER BY symbol, interval"
+    async with conn.execute(sql, params) as cur:
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
 # ── Orders ───────────────────────────────────────────────────────────────────
 
 async def insert_order(o: Dict[str, Any]) -> None:
@@ -202,6 +228,7 @@ async def update_order_status(order_id: str, status: str,
 # ── Baskets ──────────────────────────────────────────────────────────────────
 
 async def open_basket(symbol: str, start_at: int, paper_mode: bool = False) -> int:
+    """바스켓 시작 기록. paper_mode 컬럼은 과거 DB 호환용(항상 0)."""
     conn = await get_conn()
     async with _lock:
         cur = await conn.execute(

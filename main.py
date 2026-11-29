@@ -39,7 +39,6 @@ def _load_cfg() -> dict:
 
 
 cfg = _load_cfg()
-PAPER_MODE: bool = cfg.get("trading", {}).get("paper_mode", True)
 UI_PORT: int = inst.ui_port(PROFILE)
 LOG_LEVEL: str = cfg.get("logging", {}).get("level", "INFO")
 LOG_FILE: str = cfg.get("logging", {}).get("file", inst.log_path(PROFILE))
@@ -153,8 +152,6 @@ def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
         "leverage": trading.get("leverage", 10),
         "margin_mode": trading.get("margin_mode", "isolated"),
         "investment_usdt": trading.get("investment_usdt", 100.0),
-        "paper_mode": trading.get("paper_mode", True),
-        "initial_direction": trading.get("initial_direction", "long"),
         "instrument_type": trading.get("instrument_type", "futures"),
         "direction_tf": timeframe.get("direction_tf", "15m"),
         "entry_tf": timeframe.get("entry_tf", "1m"),
@@ -181,7 +178,6 @@ async def engine_main() -> None:
     raw_symbol: str = trading.get("symbol", "TQQQ")
     symbol: str = to_ccxt_symbol(raw_symbol)  # TQQQ → TQQQ/USDT:USDT
     display = to_display_symbol(symbol)
-    paper_mode: bool = trading.get("paper_mode", True)
     db_path: str = cfg_.get("database", {}).get("path", "data/trading.db")
     strategy_name: str = cfg_.get("strategy", {}).get("name", "strategy_01")
     direction_tf = cfg_.get("timeframe", {}).get("direction_tf", "15m")
@@ -245,9 +241,31 @@ async def engine_main() -> None:
         demo=demo,
         margin_mode=margin_mode,
     )
-    # API 키 ↔ 환경 일치 확인 (30017 조기 감지)
+    # API 키 ↔ 환경 일치 확인 (30017 조기 감지) + 계정 유형(UTA/클래식) 감지
     await rest.verify_credentials()
     await rest.load_markets()
+    account_type = "UTA" if rest.is_uta else "클래식"
+    logger.info("계정 유형: %s", account_type)
+
+    # API 키 권한(읽기 전용 / 쓰기) 확인 — 주문 가능한 키가 아니면 시작하지 않는다
+    from utils import api_permission as perm
+    perm_info = await rest.check_permissions(symbol if symbol in rest.markets else "BTC/USDT:USDT")
+    level = perm_info["level"]
+    logger.info(
+        "API 키 권한: %s (출처=%s, 코드=%s)",
+        perm.LEVEL_LABEL.get(level, level), perm_info["source"],
+        ",".join(perm_info["authorities"]) or "-",
+    )
+    update_state(
+        api_permission=level,
+        api_permission_source=perm_info["source"],
+        account_type=account_type,
+    )
+    if level == perm.LEVEL_READ:
+        raise ValueError(perm.permission_help(level, demo))
+    if level == perm.LEVEL_UNKNOWN:
+        logger.warning("%s", perm.permission_help(level, demo))
+
     if symbol not in rest.markets:
         swaps = sorted(
             m["base"] for m in rest.markets.values()
@@ -263,15 +281,14 @@ async def engine_main() -> None:
             f"{inst.label(environment)} 환경에 심볼이 없습니다: {symbol}\n"
             f"[⚙ 설정 → 종목·계정]에서 종목을 바꾸세요 ({CONFIG_PATH.name}).{hint}"
         )
-    if not paper_mode:
-        await rest.set_position_mode(symbol, hedge=True)
-        # 기본 격리 마진 + 레버리지 적용
-        await rest.set_margin_mode(symbol, margin_mode)
-        await rest.set_leverage(symbol, leverage, margin_mode)
-        logger.info(
-            "계정 모드: hedge · margin=%s · leverage=%dx",
-            rest.margin_mode, leverage,
-        )
+    # 헤지 모드 + 마진 모드 + 레버리지를 거래소에 적용 (실패하면 로그에 경고가 남는다)
+    await rest.set_position_mode(symbol, hedge=True)
+    await rest.set_margin_mode(symbol, margin_mode)
+    await rest.set_leverage(symbol, leverage, margin_mode)
+    logger.info(
+        "계정 모드: hedge · margin=%s · leverage=%dx",
+        rest.margin_mode, leverage,
+    )
 
     ws = BitgetWS(
         api_key=creds["key"],
@@ -281,6 +298,7 @@ async def engine_main() -> None:
     )
     await ws.load_markets()
     ws.set_symbol(symbol)
+    ws.set_uta(rest.is_uta)
 
     # 전략 로드 (rest 주입)
     engine_cfg = _build_engine_config(cfg_, rest, symbol)
@@ -338,15 +356,16 @@ async def engine_main() -> None:
 
     update_state(
         is_running=True, is_paused=False,
-        paper_mode=paper_mode, symbol=symbol, strategy_name=strategy_name,
+        paper_mode=False, symbol=symbol, strategy_name=strategy_name,
         profile=PROFILE,
         engine_start_time=time.time(),
     )
     # 이 프로필 전용 UI(Streamlit)와 상태·명령을 주고받는 브릿지
     start_bridge()
 
-    info(f"엔진 시작 | {symbol} | {'모의' if paper_mode else '실거래'}", "main")
-    logger.info("엔진 시작 | %s | %s", symbol, "모의" if paper_mode else "실거래")
+    env_name = "데모" if demo else "실운영"
+    info(f"엔진 시작 | {symbol} | {env_name} 실주문", "main")
+    logger.info("엔진 시작 | %s | %s 실주문", symbol, env_name)
 
     tasks = [
         asyncio.create_task(strategy.start(), name="strategy"),
@@ -435,8 +454,8 @@ def main() -> None:
         logger.error("API 설정이 없습니다. 종료합니다.")
         sys.exit(1)
 
-    if PAPER_MODE:
-        logger.warning("모의매매 모드 활성 — 실제 주문 없음")
+    if cfg.get("trading", {}).get("paper_mode"):
+        logger.warning("설정의 paper_mode 는 더 이상 사용하지 않습니다 — 모든 주문이 실제 Bitget 으로 전송됩니다")
 
     st_proc = start_streamlit()
     logger.info("UI: http://localhost:%d", UI_PORT)

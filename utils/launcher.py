@@ -1244,12 +1244,6 @@ class LauncherWindow:
                         padx=(0, 6) if col == 0 else (6, 0))
             self.panels[profile] = ProfilePanel(self, holder, profile)
 
-        tk.Label(
-            self.root,
-            text="실운영 UI: http://localhost:8501   |   데모 UI: http://localhost:8502",
-            font=("Malgun Gothic", 9), fg="#555555", bg=BG,
-        ).pack(side="bottom", pady=(0, 8))
-
     def update_title(self) -> None:
         running = [p.inst.label(k) for k, p in self.panels.items() if p.running]
         suffix = f" — 실행 중: {', '.join(running)}" if running else ""

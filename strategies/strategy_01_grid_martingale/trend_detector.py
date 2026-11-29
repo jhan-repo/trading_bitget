@@ -65,6 +65,13 @@ class TrendDetector:
         if len(candles) < self.swing_lookback:
             return ReverseStage.NONE
 
+        if self._reverse_stage == ReverseStage.NONE:
+            recent = [float(c["close"]) for c in candles[-self.swing_lookback:]]
+            mid = sum(recent) / len(recent)
+            self._trend = (
+                TrendState.BULLISH if recent[-1] >= mid else TrendState.BEARISH
+            )
+
         # 1단계: 순노출 연속 감소 경고
         if self._reverse_stage == ReverseStage.NONE:
             if self._check_exposure_drop():

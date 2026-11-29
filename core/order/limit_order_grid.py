@@ -1,12 +1,10 @@
 """
-그리드 지정가 주문 사전 등록 관리자
-P&L% → 가격 환산 → post_only 지정가 일괄 등록
-체결 시 다음 레벨 자동 등록
+그리드 가격 계산 및 미체결 그리드 주문 관리
+P&L% → 가격 환산 → post_only 지정가 등록 / 일괄 취소
 """
 from __future__ import annotations
 
-import asyncio
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 
 from core.exchange.bitget_rest import BitgetRest
 from logger import async_logger
@@ -19,13 +17,11 @@ class LimitOrderGrid:
 
     def __init__(self, rest: BitgetRest, symbol: str,
                  side: str,          # long / short
-                 leverage: int,
-                 paper_mode: bool = True):
+                 leverage: int):
         self._rest = rest
         self.symbol = symbol
         self.side = side              # long / short
         self.leverage = leverage
-        self.paper_mode = paper_mode
 
         # orderId → grid_level 매핑
         self._open_orders: Dict[str, int] = {}   # order_id → entry_no
@@ -47,18 +43,9 @@ class LimitOrderGrid:
 
     async def register_next(self, avg_price: float, qty: float,
                             interval_pct: float) -> Optional[str]:
-        """다음 그리드 레벨 지정가 주문 등록"""
+        """다음 그리드 레벨 post_only 지정가 주문을 실제로 등록"""
         grid_price = self.calc_grid_price(avg_price, interval_pct)
         level = self._next_level
-
-        if self.paper_mode:
-            order_id = f"grid_paper_{self.side}_{level}"
-            self._open_orders[order_id] = level
-            self._next_level += 1
-            async_logger.info(
-                f"[paper] Grid {self.side} #{level} @ {grid_price:.4f}", "Grid"
-            )
-            return order_id
 
         try:
             order_side = "buy" if self.side == "long" else "sell"
@@ -95,11 +82,6 @@ class LimitOrderGrid:
 
     async def cancel_all(self) -> int:
         """미체결 그리드 주문 전부 취소"""
-        if self.paper_mode:
-            count = len(self._open_orders)
-            self._open_orders.clear()
-            return count
-
         count = 0
         for order_id in list(self._open_orders.keys()):
             if await self._rest.cancel_order(order_id, self.symbol):

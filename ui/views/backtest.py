@@ -14,7 +14,6 @@ from utils import instance as inst
 
 PROFILE = inst.env_profile() or inst.PROFILE_LIVE
 
-st.set_page_config(page_title="백테스트", page_icon="🔬", layout="wide")
 st.title("🔬 백테스트")
 st.caption(f"{inst.badge(PROFILE)} 인스턴스 설정(`{inst.settings_path(PROFILE).name}`) 기준 기본값")
 
@@ -24,6 +23,43 @@ def load_cfg():
 
 
 cfg = load_cfg()
+
+
+def _fmt_ms(ts_ms: int) -> str:
+    return datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def load_spans() -> list:
+    from core.data import database as db
+
+    async def _query():
+        await db.init(cfg.get("database", {}).get("path", inst.db_path(PROFILE)))
+        return await db.candle_coverage()
+
+    return asyncio.run(_query())
+
+
+spans = load_spans()
+
+st.subheader("저장된 과거 봉")
+if not spans:
+    st.warning("저장된 과거 봉이 없습니다. 백테스트를 실행해도 결과가 나오지 않습니다.")
+else:
+    st.caption("아래 구간에만 백테스트할 수 있습니다. 시각은 UTC입니다.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "종목": s["symbol"],
+                "타임프레임": s["interval"],
+                "시작": _fmt_ms(s["min_ts"]),
+                "종료": _fmt_ms(s["max_ts"]),
+                "봉 수": int(s["count"]),
+            }
+            for s in spans
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
 
 # ── 입력 패널 ─────────────────────────────────────────────────────────────────
 with st.form("backtest_form"):
@@ -76,6 +112,16 @@ if submitted:
 
     start_utc = datetime(start_dt.year, start_dt.month, start_dt.day, tzinfo=timezone.utc)
     end_utc = datetime(end_dt.year, end_dt.month, end_dt.day, 23, 59, 59, tzinfo=timezone.utc)
+    start_ms = int(start_utc.timestamp() * 1000)
+    end_ms = int(end_utc.timestamp() * 1000)
+
+    from backtest.engine import assess_coverage
+
+    notice = assess_coverage(symbol, direction_tf, start_ms, end_ms, spans)
+    if notice["message"]:
+        getattr(st, notice["level"])(notice["message"])
+    if not notice["can_run"]:
+        st.stop()
 
     progress_bar = st.progress(0, text="데이터 로드 중...")
 
@@ -95,12 +141,22 @@ if submitted:
                 return await engine.run(start_utc, end_utc)
 
             result = asyncio.run(run_bt())
-            progress_bar.progress(100, text="완료!")
         except Exception as e:
             st.error(f"백테스트 오류: {e}")
             result = None
 
-    if result:
+    if result and result.get("status") == "no_data":
+        progress_bar.progress(100, text="데이터 없음")
+        st.warning("요청한 기간에 봉이 없습니다. 위의 저장된 구간을 확인해 주세요.")
+    elif result and result.get("status") == "no_baskets":
+        progress_bar.progress(100, text="청산된 바스켓 없음")
+        st.warning(
+            f"봉 {result.get('candle_count', 0)}개 "
+            f"({_fmt_ms(result['data_start'])} ~ {_fmt_ms(result['data_end'])})를 사용했지만, "
+            "익절로 닫힌 바스켓이 없어 성과를 계산하지 못했습니다."
+        )
+    elif result and result.get("status") == "ok":
+        progress_bar.progress(100, text="완료")
         st.divider()
         # ── 요약 메트릭 ────────────────────────────────────────────────────────
         st.subheader("📊 성과 요약")

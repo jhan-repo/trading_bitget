@@ -8,7 +8,6 @@ from utils import instance as inst
 
 PROFILE = inst.env_profile() or inst.PROFILE_LIVE
 
-st.set_page_config(page_title="대시보드", page_icon="📊", layout="wide")
 st.title(f"📊 실시간 대시보드 · {inst.badge(PROFILE)}")
 
 from ui.state import get_state, update_state
@@ -43,6 +42,31 @@ st.divider()
 @st.fragment(run_every=2)
 def render_live():
     s = get_state()
+
+    awaiting = bool(getattr(s, "awaiting_entry", False))
+    chosen = getattr(s, "initial_direction", "") or ""
+
+    if not s.is_running:
+        st.info("런처에서 이 인스턴스를 실행한 뒤, 여기서 첫 진입 방향을 고르고 시작하세요.")
+    elif awaiting:
+        st.subheader("첫 진입")
+        st.caption("선택한 방향 한쪽만 먼저 진입합니다. 이후 바스켓 청산 뒤에는 방향판단 TF 추세로 자동 재진입합니다.")
+        direction = st.radio(
+            "방향",
+            ["long", "short"],
+            horizontal=True,
+            format_func=lambda x: "롱" if x == "long" else "숏",
+            key="first_entry_side",
+        )
+        if st.button("▶ 시작", type="primary"):
+            if direction == "short":
+                update_state(cmd_start_short=True)
+            else:
+                update_state(cmd_start_long=True)
+            st.toast("첫 진입을 시작했습니다.")
+    elif chosen in ("long", "short"):
+        label = "롱" if chosen == "long" else "숏"
+        st.caption(f"이번 사이클 첫 진입 방향: {label}")
 
     # 상단 메트릭
     m1, m2, m3, m4, m5 = st.columns(5)

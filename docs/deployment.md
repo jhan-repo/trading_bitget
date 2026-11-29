@@ -49,7 +49,7 @@ BitgetBot/                 ← dist/BitgetBot/ 폴더 전체 전달
 ├── BitgetBot.exe          # 메인 실행 파일
 ├── _internal/             # 런타임 (필수, 삭제 금지)
 └── config/
-    └── settings.yaml      # 기본 설정 (paper_mode: true 권장)
+    └── settings.yaml      # 기본 설정
 ```
 
 - API 키는 첫 실행 시 다이얼로그에서 입력 → `config/api_config.enc` 에 AES-256 암호화 저장
@@ -57,11 +57,11 @@ BitgetBot/                 ← dist/BitgetBot/ 폴더 전체 전달
 
 ---
 
-## 모의매매 배포 (타인 테스트)
+## 데모 배포 (타인 테스트)
 
 1. `dist/BitgetBot/` 폴더 전체 전달
-2. `settings.yaml`에서 `trading.paper_mode: true` 설정
-3. 실제 주문 없이 가상 포지션으로 전략 검증
+2. 상대가 **데모 API 키**를 데모 슬롯에 등록해 데모 인스턴스로 실행 (모의매매 모드 없음)
+3. Bitget 데모 서버에 실제 주문이 나가며 수수료·체결내역은 거래소 값
 4. 텔레그램 설정은 각자 첫 실행/UI에서 입력
 
 ---

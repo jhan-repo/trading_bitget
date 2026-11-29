@@ -1,149 +1,176 @@
 """
-주문 실행·추적 매니저
-실거래 / 모의매매 모드 통합 처리
+주문 실행·추적 매니저 — 모든 주문은 실제 Bitget(실운영/데모)으로 전송된다.
+
+체결 수량·평균가·수수료는 주문 접수 후 REST(fetch_order)로 확인한 거래소 값만 쓴다.
+(모의 체결·추정 수수료 없음)
 """
 from __future__ import annotations
 
-import time
+import asyncio
 import uuid
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 from core.exchange.bitget_rest import BitgetRest
+from core.exchange.order_norm import BOT_CLIENT_PREFIX, has_fill, is_terminal
 from core.data import database as db
 from logger import async_logger
 
+_MARKET_POLL_TRIES = 12      # 시장가 체결 확인 최대 횟수
+_POLL_DELAY = 0.25           # 초
+_FEE_RETRY_TRIES = 3         # 체결됐는데 수수료가 비어 있을 때 재조회 횟수
+
 
 class OrderManager:
-    def __init__(self, rest: BitgetRest, symbol: str,
-                 paper_mode: bool = True, basket_id: int = 0):
+    def __init__(self, rest: BitgetRest, symbol: str, basket_id: int = 0):
         self._rest = rest
         self.symbol = symbol
-        self.paper_mode = paper_mode
         self.basket_id = basket_id
 
-        # 수수료 집계
+        # 이 봇이 낸 주문 → (hold_side, trade_side). WS 이벤트 필터·방향 복원용
+        self._meta: Dict[str, Tuple[str, str]] = {}
+
+        # 수수료 집계 (거래소가 알려준 값의 합)
         self.total_fee: float = 0.0
         self.maker_fee: float = 0.0
         self.taker_fee: float = 0.0
 
+    # ── 공개 API ─────────────────────────────────────────────────────────────
+
+    @property
+    def known_ids(self) -> set:
+        return set(self._meta.keys())
+
     async def open_long(self, qty: float, price: Optional[float] = None,
                         use_maker: bool = True) -> Dict[str, Any]:
-        """롱 진입 주문"""
-        return await self._place(
-            side="buy", hold_side="long", trade_side="open",
-            qty=qty, price=price, use_maker=use_maker
-        )
+        """롱 진입. price 가 있고 use_maker 면 post_only 지정가, 아니면 시장가."""
+        return await self._place("buy", "long", "open", qty, price, use_maker)
 
     async def open_short(self, qty: float, price: Optional[float] = None,
                          use_maker: bool = True) -> Dict[str, Any]:
-        """숏 진입 주문"""
-        return await self._place(
-            side="sell", hold_side="short", trade_side="open",
-            qty=qty, price=price, use_maker=use_maker
-        )
+        return await self._place("sell", "short", "open", qty, price, use_maker)
 
     async def close_long(self, qty: float, price: Optional[float] = None,
                          use_maker: bool = False) -> Dict[str, Any]:
-        """롱 청산 주문 (기본 market)"""
-        return await self._place(
-            side="sell", hold_side="long", trade_side="close",
-            qty=qty, price=price, use_maker=use_maker
-        )
+        """롱 청산 (기본 시장가)"""
+        return await self._place("sell", "long", "close", qty, price, use_maker)
 
     async def close_short(self, qty: float, price: Optional[float] = None,
                           use_maker: bool = False) -> Dict[str, Any]:
-        """숏 청산 주문"""
-        return await self._place(
-            side="buy", hold_side="short", trade_side="close",
-            qty=qty, price=price, use_maker=use_maker
-        )
+        return await self._place("buy", "short", "close", qty, price, use_maker)
 
     async def close_all_market(self, long_qty: float,
                                short_qty: float) -> Dict[str, Any]:
-        """전체 포지션 시장가 긴급 청산"""
-        results = {}
-        if long_qty > 0:
-            results["long"] = await self.close_long(long_qty, use_maker=False)
-        if short_qty > 0:
-            results["short"] = await self.close_short(short_qty, use_maker=False)
+        """전체 포지션 시장가 긴급 청산. 한쪽이 실패해도 다른 쪽은 계속 시도한다."""
+        results: Dict[str, Any] = {}
+        for key, qty, fn in (("long", long_qty, self.close_long),
+                             ("short", short_qty, self.close_short)):
+            if qty <= 0:
+                continue
+            try:
+                results[key] = await fn(qty, use_maker=False)
+            except Exception as exc:
+                async_logger.error(f"[{self.symbol}] {key} 시장가 청산 실패: {exc}", "OrderManager")
+                results[key] = None
         return results
 
-    # ── Internal ─────────────────────────────────────────────────────────────
+    async def confirm(self, order_id: str) -> Dict[str, Any]:
+        """주문 최종 상태·체결·수수료를 REST 로 확인 (WS 이벤트 처리용)."""
+        return await self._settle(order_id, wait_terminal=False)
 
-    async def _place(self, side: str, hold_side: str, trade_side: str,
-                     qty: float, price: Optional[float],
-                     use_maker: bool) -> Dict[str, Any]:
-        client_oid = f"tb_{uuid.uuid4().hex[:12]}"
-        now_ms = int(time.time() * 1000)
+    async def cancel(self, order_id: str) -> bool:
+        return await self._rest.cancel_order(order_id, self.symbol)
 
-        order_type = "limit" if (use_maker and price is not None) else "market"
-        tif = "post_only" if (use_maker and order_type == "limit") else "gtc"
-
-        if self.paper_mode:
-            # 모의매매: 가상 체결 (현재가 or 지정가로 즉시 체결 가정)
-            order = {
-                "order_id": f"paper_{client_oid}",
-                "client_oid": client_oid,
-                "symbol": self.symbol,
-                "side": side,
-                "hold_side": hold_side,
-                "trade_side": trade_side,
-                "order_type": order_type,
-                "tif": tif,
-                "is_maker": use_maker,
-                "price": price or 0.0,
-                "qty": qty,
-                "avg_price": price or 0.0,
-                "cum_exec_qty": qty,
-                "status": "filled",
-                "fee": qty * (price or 0) * (0.0002 if use_maker else 0.0006),
-                "fee_coin": "USDT",
-                "paper_mode": True,
-                "basket_id": self.basket_id,
-                "created_at": now_ms,
-                "updated_at": now_ms,
-            }
-        else:
-            # 실거래
-            try:
-                raw = await self._rest.place_order(
-                    symbol=self.symbol,
-                    side=side,
-                    order_type=order_type,
-                    qty=qty,
-                    price=price,
-                    tif=tif,
-                    hold_side=hold_side,
-                    trade_side=trade_side,
-                    client_oid=client_oid,
-                )
-                order = {**raw,
-                         "hold_side": hold_side,
-                         "trade_side": trade_side,
-                         "tif": tif,
-                         "is_maker": use_maker,
-                         "paper_mode": False,
-                         "basket_id": self.basket_id}
-            except Exception as e:
-                async_logger.error(f"주문 오류: {e}", "OrderManager")
-                raise
-
-        # DB 저장 (비차단)
-        await db.insert_order(order)
-
-        # 수수료 집계
-        fee = float(order.get("fee", 0))
+    async def record(self, order: Dict[str, Any]) -> None:
+        """확정된 체결 주문을 DB 에 기록하고 수수료를 집계한다 (주문당 1회 호출)."""
+        order = {**order, "basket_id": self.basket_id}
+        try:
+            await db.insert_order(order)
+        except Exception as exc:
+            async_logger.error(f"주문 DB 기록 실패: {exc}", "OrderManager")
+        fee = float(order.get("fee") or 0)
         self.total_fee += fee
         if order.get("is_maker"):
             self.maker_fee += fee
         else:
             self.taker_fee += fee
 
-        action = "open" if trade_side == "open" else "close"
+    # ── Internal ─────────────────────────────────────────────────────────────
+
+    async def _place(self, side: str, hold_side: str, trade_side: str,
+                     qty: float, price: Optional[float],
+                     use_maker: bool) -> Dict[str, Any]:
+        client_oid = f"{BOT_CLIENT_PREFIX}{uuid.uuid4().hex[:12]}"
+        order_type = "limit" if (use_maker and price is not None) else "market"
+        tif = "post_only" if order_type == "limit" else "gtc"
+
+        try:
+            accepted = await self._rest.place_order(
+                symbol=self.symbol,
+                side=side,
+                order_type=order_type,
+                qty=qty,
+                price=price,
+                tif=tif,
+                hold_side=hold_side,
+                trade_side=trade_side,
+                client_oid=client_oid,
+            )
+        except Exception as exc:
+            async_logger.error(
+                f"[{self.symbol}] 주문 거부/오류 {hold_side} {trade_side} "
+                f"{order_type} qty={qty} price={price}: {exc}", "OrderManager",
+            )
+            raise
+
+        order_id = str(accepted.get("order_id") or "")
+        if not order_id:
+            raise RuntimeError("거래소 응답에 order_id 가 없습니다")
+        self._meta[order_id] = (hold_side, trade_side)
         async_logger.info(
-            f"[{self.symbol}] {hold_side.upper()} {action} "
-            f"qty={qty} price={price or 'market'} "
-            f"{'[paper]' if self.paper_mode else ''}",
-            "OrderManager"
+            f"[{self.symbol}] 주문 접수 {hold_side.upper()} {trade_side} "
+            f"{order_type} qty={qty} price={price or 'market'} id={order_id}",
+            "OrderManager",
         )
+
+        order = await self._settle(order_id, wait_terminal=(order_type == "market"))
+        order["client_oid"] = order.get("client_oid") or client_oid
+        return order
+
+    async def _settle(self, order_id: str, wait_terminal: bool) -> Dict[str, Any]:
+        """거래소에서 주문을 조회해 확정 값을 만든다."""
+        hold_side, trade_side = self._meta.get(order_id, ("", ""))
+        tries = _MARKET_POLL_TRIES if wait_terminal else 1
+        order: Dict[str, Any] = {}
+        for i in range(tries):
+            order = await self._rest.fetch_order(
+                order_id, self.symbol, hold_side=hold_side, trade_side=trade_side
+            )
+            if is_terminal(order) or i == tries - 1:
+                break
+            await asyncio.sleep(_POLL_DELAY)
+
+        if is_terminal(order) and has_fill(order) and float(order.get("fee") or 0) <= 0:
+            for _ in range(_FEE_RETRY_TRIES):
+                await asyncio.sleep(_POLL_DELAY * 2)
+                again = await self._rest.fetch_order(
+                    order_id, self.symbol, hold_side=hold_side, trade_side=trade_side
+                )
+                if float(again.get("fee") or 0) > 0:
+                    order = again
+                    break
+            if float(order.get("fee") or 0) <= 0:
+                try:
+                    fee = await self._rest.fetch_order_fee(
+                        order_id, self.symbol, int(order.get("created_at") or 0) - 60_000
+                    )
+                    if fee > 0:
+                        order["fee"] = fee
+                except Exception as exc:
+                    async_logger.warning(f"체결 내역 수수료 조회 실패: {exc}", "OrderManager")
+            if float(order.get("fee") or 0) <= 0:
+                async_logger.warning(
+                    f"[{self.symbol}] 주문 {order_id} 수수료를 거래소에서 확인하지 못했습니다 (0 으로 기록)",
+                    "OrderManager",
+                )
+        order["basket_id"] = self.basket_id
         return order

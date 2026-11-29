@@ -65,11 +65,16 @@ class SharedState:
     # ── 엔진 상태 ─────────────────────────────
     is_running: bool = False
     is_paused: bool = False
-    paper_mode: bool = True
+    paper_mode: bool = False        # 과거 호환용 — 항상 실주문이므로 False
+    api_permission: str = ""        # write(주문 가능) | read(읽기 전용) | unknown
+    api_permission_source: str = ""  # account_info | probe
+    account_type: str = ""          # UTA | 클래식
     profile: str = ""               # live | demo (독립 인스턴스 식별)
     symbol: str = ""
     strategy_name: str = "strategy_01"
     engine_start_time: float = 0.0
+    awaiting_entry: bool = False       # 대시보드에서 첫 진입 방향을 기다리는 중
+    initial_direction: str = ""         # 이번 사이클에 고른 첫 진입 방향 long/short
 
     # ── 오늘 통계 ─────────────────────────────
     today_realized_pnl: float = 0.0
@@ -91,6 +96,8 @@ class SharedState:
     cmd_resume: bool = False
     cmd_close_all: bool = False
     cmd_close_all_confirmed: bool = False
+    cmd_start_long: bool = False
+    cmd_start_short: bool = False
 
     # ── 에러 메시지 ───────────────────────────
     last_error: str = ""
@@ -106,7 +113,10 @@ _lock = threading.Lock()
 #   엔진  : 1초마다 data/state_<profile>.json 스냅샷 기록, data/cmd_<profile>.json 명령 수신
 #   UI    : TRADING_ROLE=ui 이면 get_state() 가 스냅샷 파일을 읽고,
 #           update_state(cmd_*) 는 명령 파일로 전달한다.
-_CMD_KEYS = ("cmd_pause", "cmd_resume", "cmd_close_all", "cmd_close_all_confirmed")
+_CMD_KEYS = (
+    "cmd_pause", "cmd_resume", "cmd_close_all", "cmd_close_all_confirmed",
+    "cmd_start_long", "cmd_start_short",
+)
 _STALE_SEC = 6.0
 _ui_cache: Dict[str, Any] = {"mtime": 0.0, "state": None}
 

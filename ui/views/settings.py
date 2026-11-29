@@ -9,7 +9,6 @@ from utils import instance as inst
 
 PROFILE = inst.env_profile() or inst.PROFILE_LIVE
 
-st.set_page_config(page_title="설정", page_icon="⚙️", layout="wide")
 st.title("⚙️ 설정")
 st.caption(
     f"**{inst.badge(PROFILE)} 인스턴스** 전용 설정입니다 — "
@@ -321,11 +320,11 @@ with tab2:
     )
     investment = st.number_input("투자금 (USDT)", min_value=10.0,
                                   value=float(t.get("investment_usdt", 100.0)), step=10.0)
-    init_dir = st.radio("첫 진입 방향", ["long", "short"],
-                         index=0 if t.get("initial_direction", "long") == "long" else 1,
-                         horizontal=True)
-    paper_mode = st.checkbox("모의매매 모드 (실제 주문 없음)",
-                              value=t.get("paper_mode", True))
+    st.caption("첫 진입 방향은 여기에 저장하지 않습니다. 대시보드에서 시작할 때 롱/숏을 고르고, 이후 자동 재진입은 방향판단 TF 추세를 따릅니다.")
+    st.info(
+        f"주문은 항상 실제 Bitget **{env_label(environment)}** 계정으로 전송됩니다 "
+        "(수수료·체결내역은 거래소 기준). 선물 주문 쓰기 권한이 있는 API 키가 필요합니다."
+    )
 
     if st.button("종목·계정 저장", type="primary"):
         _sym_ok = True
@@ -343,16 +342,17 @@ with tab2:
                 + (" (Bitget 데모는 일부 종목만 지원)" if demo else "")
             )
         else:
-            cfg["trading"] = {
+            trading_cfg = {
                 **t,
                 "symbol": symbol.strip(),
                 "instrument_type": inst_type,
                 "leverage": leverage,
                 "margin_mode": margin_mode,
                 "investment_usdt": investment,
-                "initial_direction": init_dir,
-                "paper_mode": paper_mode,
             }
+            trading_cfg.pop("initial_direction", None)
+            trading_cfg.pop("paper_mode", None)
+            cfg["trading"] = trading_cfg
             save_config(cfg)
             st.success(f"✅ 저장 완료 — {symbol} ({inst_type}) → {to_ccxt_symbol(symbol)}")
 
@@ -428,14 +428,49 @@ with tab4:
         expand_ratio = st.number_input("간격 확대 배수",
                                         value=float(g.get("expand_ratio", 1.1)),
                                         step=0.05, min_value=1.0)
-        spread_stop = st.number_input("스프레드 중단 임계값",
-                                       value=int(g.get("spread_stop_threshold", 80)),
-                                       step=1)
 
     use_long = st.checkbox("롱 방향 활성화", value=bool(g.get("use_long", True)))
     use_short = st.checkbox("숏 방향 활성화", value=bool(g.get("use_short", True)))
     stop_reverse = st.checkbox("추세 감지 시 역방향 중단",
                                 value=bool(g.get("stop_reverse_on_trend", False)))
+
+    st.markdown("**따라가는 스탑**")
+    st.caption(
+        "수익이 난 방향으로 고점(저점)이 움직이면 스탑도 그 비율만큼 따라 올라갑니다. "
+        "스탑은 불리한 쪽으로는 내려가지 않고, 가격이 스탑에 닿으면 그 방향을 청산합니다. "
+        "예: 롱 60000, 고점 62000, 잠금 75% → 스탑 61500. "
+        "수수료와 펀딩을 넣은 본전가가 더 유리하면 스탑은 본전가 아래로 두지 않습니다."
+    )
+    profit_trail = st.checkbox(
+        "따라가는 스탑 사용",
+        value=bool(g.get("profit_trail", True)),
+    )
+    t1, t2, t3 = st.columns(3)
+    trail_keep_large = t1.number_input(
+        "큰 수익일 때 잠그는 비율 (%)",
+        value=float(g.get("trail_keep_large", 0.75)) * 100,
+        step=1.0, min_value=1.0, max_value=99.0,
+        help="75면 상승분의 3/4를 지킵니다. 60000→62000이면 스탑 61500.",
+    ) / 100
+    trail_keep_small = t2.number_input(
+        "작은 수익일 때 잠그는 비율 (%)",
+        value=float(g.get("trail_keep_small", 2.0 / 3.0)) * 100,
+        step=1.0, min_value=1.0, max_value=99.0,
+        help="상승폭이 아래 기준보다 작을 때 씁니다. 66.67은 상승분의 2/3.",
+    ) / 100
+    trail_large_pct = t3.number_input(
+        "큰 수익 기준 (평균가 대비 %)",
+        value=float(g.get("trail_large_profit_pct", 0.01)) * 100,
+        step=0.1, min_value=0.0,
+        help="고점이 평균가보다 이 비율 이상 유리하면 큰 수익 잠금 비율을 씁니다. 0이면 항상 큰 수익 비율.",
+    ) / 100
+    trail_activate_pct = st.number_input(
+        "스탑 가동 최소 수익 (평균가 대비 %)",
+        value=float(g.get("trail_activate_pct", 0.003)) * 100,
+        step=0.05, min_value=0.0, format="%.3f",
+        help="고점이 평균가보다 이 비율 이상 유리해질 때부터 스탑을 가동합니다. "
+             "진입 직후 수수료 수준의 등락으로 바로 청산되는 것을 막습니다. 0이면 즉시 가동.",
+    ) / 100
 
     if st.button("그리드 파라미터 저장"):
         cfg["grid"] = {
@@ -445,8 +480,13 @@ with tab4:
             "expand_interval": expand, "expand_start": expand_start,
             "expand_ratio": expand_ratio, "use_long": use_long,
             "use_short": use_short, "stop_reverse_on_trend": stop_reverse,
-            "spread_stop_threshold": spread_stop,
+            "profit_trail": profit_trail,
+            "trail_keep_large": trail_keep_large,
+            "trail_keep_small": trail_keep_small,
+            "trail_large_profit_pct": trail_large_pct,
+            "trail_activate_pct": trail_activate_pct,
         }
+        cfg["grid"].pop("spread_stop_threshold", None)
         save_config(cfg)
         st.success("✅ 저장 완료")
 
@@ -490,9 +530,6 @@ with tab6:
                              value=str(tg.get("chat_id", "")))
     tg_level = st.selectbox("알림 레벨", ["all", "major", "error"],
                              index=["all","major","error"].index(tg.get("notify_level","all")))
-    tg_interval = st.number_input("주기 보고 간격 (분)",
-                                   value=int(tg.get("report_interval_min", 60)),
-                                   step=10, min_value=5)
 
     # 같은 봇 토큰 안내 (저장된 값 기준)
     if PROFILE == "demo":
@@ -517,7 +554,7 @@ with tab6:
         cfg["telegram"] = {
             "enabled": tg_enabled, "bot_token": tg_token,
             "chat_id": tg_chat, "notify_level": tg_level,
-            "report_interval_min": tg_interval,
         }
+        cfg["telegram"].pop("report_interval_min", None)
         save_config(cfg)
         st.success("✅ 저장 완료 — 해당 인스턴스를 재시작하면 적용됩니다")
