@@ -1,0 +1,137 @@
+"""
+백테스트 — 과거 데이터 전략 시뮬레이션
+"""
+import asyncio
+from datetime import datetime, timezone, timedelta
+
+import streamlit as st
+import plotly.graph_objects as go
+import pandas as pd
+import yaml
+from pathlib import Path
+
+from utils import instance as inst
+
+PROFILE = inst.env_profile() or inst.PROFILE_LIVE
+
+st.set_page_config(page_title="백테스트", page_icon="🔬", layout="wide")
+st.title("🔬 백테스트")
+st.caption(f"{inst.badge(PROFILE)} 인스턴스 설정(`{inst.settings_path(PROFILE).name}`) 기준 기본값")
+
+
+def load_cfg():
+    return inst.load_settings(PROFILE)
+
+
+cfg = load_cfg()
+
+# ── 입력 패널 ─────────────────────────────────────────────────────────────────
+with st.form("backtest_form"):
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        symbol = st.text_input("종목", value=cfg.get("trading", {}).get("symbol", "TQQQ"))
+        leverage = st.number_input("레버리지", value=int(cfg.get("trading", {}).get("leverage", 10)),
+                                    min_value=1, max_value=100)
+    with col2:
+        tf_opts = ["1m","5m","15m","30m","1H","4H","1D"]
+        direction_tf = st.selectbox("방향판단 TF", tf_opts, index=2)
+        investment = st.number_input("투자금 (USDT)",
+                                      value=float(cfg.get("trading", {}).get("investment_usdt", 100.0)),
+                                      min_value=10.0)
+    with col3:
+        end_date = datetime.now(timezone.utc).date()
+        start_date = end_date - timedelta(days=90)
+        start_dt = st.date_input("시작일", value=start_date)
+        end_dt = st.date_input("종료일", value=end_date)
+
+    # 그리드 파라미터
+    st.markdown("**그리드 파라미터** (기본값은 settings.yaml 사용)")
+    g = cfg.get("grid", {})
+    gc1, gc2, gc3, gc4 = st.columns(4)
+    base_int = gc1.number_input("진입 간격 (%)", value=float(g.get("base_interval", 0.06)) * 100,
+                                 step=0.5) / 100
+    basket_tp = gc2.number_input("익절 목표 (%)", value=float(g.get("basket_tp", 0.05)) * 100,
+                                  step=0.5) / 100
+    lot_mult = gc3.number_input("랏 배수", value=float(g.get("lot_multiplier", 1.2)), step=0.1)
+    expand_ratio = gc4.number_input("간격 확대 배수", value=float(g.get("expand_ratio", 1.1)), step=0.05)
+
+    submitted = st.form_submit_button("🚀 백테스트 실행", type="primary")
+
+# ── 실행 ─────────────────────────────────────────────────────────────────────
+if submitted:
+    bt_cfg = {
+        **cfg,
+        "symbol": symbol,
+        "leverage": leverage,
+        "direction_tf": direction_tf,
+        "investment_usdt": investment,
+        "grid": {
+            **g,
+            "base_interval": base_int,
+            "basket_tp": basket_tp,
+            "lot_multiplier": lot_mult,
+            "expand_ratio": expand_ratio,
+        },
+    }
+
+    start_utc = datetime(start_dt.year, start_dt.month, start_dt.day, tzinfo=timezone.utc)
+    end_utc = datetime(end_dt.year, end_dt.month, end_dt.day, 23, 59, 59, tzinfo=timezone.utc)
+
+    progress_bar = st.progress(0, text="데이터 로드 중...")
+
+    def on_progress(cur, total):
+        pct = int(cur / total * 100) if total > 0 else 0
+        progress_bar.progress(pct, text=f"시뮬레이션 중... {pct}%")
+
+    with st.spinner("백테스트 실행 중..."):
+        try:
+            from backtest.engine import BacktestEngine
+            from core.data import database as db
+
+            async def run_bt():
+                await db.init(cfg.get("database", {}).get("path", inst.db_path(PROFILE)))
+                engine = BacktestEngine(bt_cfg)
+                engine.on_progress(on_progress)
+                return await engine.run(start_utc, end_utc)
+
+            result = asyncio.run(run_bt())
+            progress_bar.progress(100, text="완료!")
+        except Exception as e:
+            st.error(f"백테스트 오류: {e}")
+            result = None
+
+    if result:
+        st.divider()
+        # ── 요약 메트릭 ────────────────────────────────────────────────────────
+        st.subheader("📊 성과 요약")
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("순 수익", f"{result.get('total_net_pnl', 0):+.2f} USDT")
+        m2.metric("수익률", f"{result.get('roi_pct', 0):+.2f}%")
+        m3.metric("MDD", f"-{result.get('mdd_pct', 0):.2f}%")
+        m4.metric("샤프 비율", f"{result.get('sharpe_ratio', 0):.3f}")
+        m5.metric("승률", f"{result.get('win_rate_pct', 0):.1f}%")
+        m6.metric("바스켓 수", str(result.get("total_baskets", 0)))
+
+        m7, m8, m9 = st.columns(3)
+        m7.metric("Maker 비율", f"{result.get('maker_pct', 0):.1f}%")
+        m8.metric("총 수수료", f"{result.get('total_fee', 0):.4f} USDT")
+        m9.metric("수수료 절감 추정", f"{result.get('fee_saved_est', 0):.4f} USDT")
+
+        # ── 누적 P&L 차트 ──────────────────────────────────────────────────────
+        pnl_series = result.get("net_pnl_series", [])
+        if pnl_series:
+            cumulative = []
+            cum = 0
+            for p in pnl_series:
+                cum += p
+                cumulative.append(cum)
+
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                y=cumulative, mode="lines", name="누적 순 P&L",
+                line=dict(color="#00cc88", width=2),
+                fill="tozeroy", fillcolor="rgba(0,204,136,0.1)",
+            ))
+            fig.update_layout(title="누적 순 손익 (USDT)", height=300,
+                               xaxis_title="바스켓 #", yaxis_title="USDT")
+            st.plotly_chart(fig, use_container_width=True)

@@ -1,0 +1,35 @@
+# Bitget 매매 봇 - 의존성 패키지
+# Python 3.11+
+
+# Exchange API
+ccxt[pro]>=4.3.0            # Bitget WebSocket + REST (UTA 지원)
+
+# Async
+aiohttp>=3.9.0
+aiosqlite>=0.20.0
+
+# Data
+pandas>=2.1.0
+numpy>=1.26.0
+
+# UI
+streamlit>=1.35.0
+plotly>=5.20.0
+streamlit-authenticator>=0.3.1  # VPS 인증 (선택)
+
+# Security
+cryptography>=42.0.0
+
+# Telegram
+python-telegram-bot>=21.0.0
+
+# Config
+pyyaml>=6.0.1
+
+# Utilities
+python-dateutil>=2.9.0
+
+# Dev / Build (선택)
+pyinstaller>=6.5.0           # EXE 빌드
+pytest>=8.0.0                # 단위 테스트
+pytest-asyncio>=0.23.0

@@ -1,0 +1,475 @@
+"""
+main.py — 거래 엔진 메인 엔트리포인트
+  - 엔진 루프(asyncio) 실행
+  - Streamlit 서버 서브프로세스 기동
+  - Ctrl+C / 오류 시 정상 종료
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import yaml
+
+# ── 프로필 (live / demo) — 프로필마다 완전히 독립된 인스턴스 ───────────────────
+# 실행:  python main.py --profile live   |   python main.py --profile demo
+# (GUI 런처는 프로필마다 별도 프로세스로 이 파일을 실행한다)
+ROOT = Path(__file__).parent.resolve()
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from utils import instance as inst  # noqa: E402
+
+PROFILE: str = inst.resolve_profile(sys.argv[1:])
+os.environ["TRADING_PROFILE"] = PROFILE          # 자식(Streamlit)·하위 모듈이 참조
+os.environ.setdefault("TRADING_ROLE", "engine")
+
+# ── 설정 로드 (프로필 전용 파일: config/settings.<profile>.yaml) ──────────────
+CONFIG_PATH = inst.ensure_settings(PROFILE)
+
+
+def _load_cfg() -> dict:
+    return inst.load_settings(PROFILE)
+
+
+cfg = _load_cfg()
+PAPER_MODE: bool = cfg.get("trading", {}).get("paper_mode", True)
+UI_PORT: int = inst.ui_port(PROFILE)
+LOG_LEVEL: str = cfg.get("logging", {}).get("level", "INFO")
+LOG_FILE: str = cfg.get("logging", {}).get("file", inst.log_path(PROFILE))
+
+# Windows 파이프/로그 한글 깨짐 방지
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format=f"%(asctime)s [%(levelname)s] [{PROFILE.upper()}] %(name)s: %(message)s",
+    stream=sys.stdout,
+    force=True,
+)
+logger = logging.getLogger("main")
+
+
+# ── Streamlit 서버 기동 ───────────────────────────────────────────────────────
+def _port_open(port: int) -> bool:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def start_streamlit() -> Optional[subprocess.Popen]:
+    if _port_open(UI_PORT):
+        logger.info("Streamlit 이미 실행 중 (port %d)", UI_PORT)
+        return None
+
+    Path("logs").mkdir(parents=True, exist_ok=True)
+    log_path = inst.streamlit_log_path(PROFILE)
+    log_file = open(log_path, "w", encoding="utf-8")
+
+    # Streamlit 은 이 프로필 전용 인스턴스 — 설정/DB/상태 파일을 프로필 기준으로 읽는다
+    child_env = os.environ.copy()
+    child_env["TRADING_PROFILE"] = PROFILE
+    child_env["TRADING_ROLE"] = "ui"
+    child_env["PYTHONUTF8"] = "1"
+
+    cmd = [
+        sys.executable, "-m", "streamlit", "run",
+        str((ROOT / "ui" / "app.py").resolve()),
+        "--server.port", str(UI_PORT),
+        "--server.headless", "true",
+        "--server.address", "localhost",
+        "--browser.gatherUsageStats", "false",
+        "--theme.base", "dark",
+    ]
+    logger.info("Streamlit 서버 기동: %s", " ".join(cmd))
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        cwd=str(ROOT),
+        env=child_env,
+        creationflags=creationflags,
+    )
+
+    for i in range(40):
+        if proc.poll() is not None:
+            logger.error(
+                "Streamlit 기동 실패 (exit=%s). %s 확인",
+                proc.returncode, log_path,
+            )
+            break
+        if _port_open(UI_PORT):
+            logger.info("Streamlit 준비 완료 (%.1fs)", (i + 1) * 0.5)
+            break
+        time.sleep(0.5)
+    else:
+        logger.warning("Streamlit 포트 %d 대기 시간 초과", UI_PORT)
+
+    return proc
+
+
+# ── API 자격증명 로드 ─────────────────────────────────────────────────────────
+def _load_credentials(profile: str = "live") -> Dict[str, str]:
+    """암호화된 API 키 복호화 (profile: live | demo)."""
+    from utils.crypto import api_config_exists, load_api_config
+    import getpass
+
+    if not api_config_exists():
+        raise FileNotFoundError("API 설정 파일이 없습니다.")
+
+    pw = os.environ.get("TRADING_BITGET_PASSWORD", "").strip()
+    if not pw:
+        pw = getpass.getpass("암호화 비밀번호: ").strip()
+    if not pw:
+        raise ValueError("암호화 비밀번호가 필요합니다.")
+
+    return load_api_config(pw, profile=profile)
+
+
+def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
+    """settings.yaml + trading/timeframe 평탄화 + rest 주입"""
+    trading = cfg_.get("trading", {})
+    timeframe = cfg_.get("timeframe", {})
+    return {
+        **cfg_,
+        **trading,
+        **timeframe,
+        "symbol": symbol,  # ccxt 정규화 심볼 (예: TQQQ/USDT:USDT)
+        "leverage": trading.get("leverage", 10),
+        "margin_mode": trading.get("margin_mode", "isolated"),
+        "investment_usdt": trading.get("investment_usdt", 100.0),
+        "paper_mode": trading.get("paper_mode", True),
+        "initial_direction": trading.get("initial_direction", "long"),
+        "instrument_type": trading.get("instrument_type", "futures"),
+        "direction_tf": timeframe.get("direction_tf", "15m"),
+        "entry_tf": timeframe.get("entry_tf", "1m"),
+        "_rest": rest,
+    }
+
+
+# ── 엔진 메인 루프 ─────────────────────────────────────────────────────────────
+async def engine_main() -> None:
+    from core.data import database as db
+    from core.data import market_data
+    from core.exchange.bitget_rest import BitgetRest
+    from core.exchange.bitget_ws import BitgetWS
+    from strategies.strategy_manager import StrategyManager
+    from notifier.telegram_notifier import configure as tg_notify_cfg, worker as tg_notify_wk
+    from notifier.telegram_bot import configure as tg_bot_cfg, polling_worker
+    from logger.async_logger import worker as log_worker, info, error
+    from ui.state import update_state
+
+    from utils.symbol import to_ccxt_symbol, to_display_symbol
+
+    cfg_ = _load_cfg()
+    trading = cfg_.get("trading", {})
+    raw_symbol: str = trading.get("symbol", "TQQQ")
+    symbol: str = to_ccxt_symbol(raw_symbol)  # TQQQ → TQQQ/USDT:USDT
+    display = to_display_symbol(symbol)
+    paper_mode: bool = trading.get("paper_mode", True)
+    db_path: str = cfg_.get("database", {}).get("path", "data/trading.db")
+    strategy_name: str = cfg_.get("strategy", {}).get("name", "strategy_01")
+    direction_tf = cfg_.get("timeframe", {}).get("direction_tf", "15m")
+    entry_tf = cfg_.get("timeframe", {}).get("entry_tf", "1m")
+
+    from utils.exchange_env import env_label, env_badge
+    from utils.crypto import list_profiles, verify_password
+    from ui.state import start_bridge
+    import getpass
+
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    Path("logs").mkdir(parents=True, exist_ok=True)
+
+    # 암호화 비밀번호 (실운영·데모 공통 1개)
+    pw = os.environ.get("TRADING_BITGET_PASSWORD", "").strip()
+    if not pw:
+        pw = getpass.getpass("암호화 비밀번호: ").strip()
+    if not pw or not verify_password(pw):
+        raise ValueError("암호화 비밀번호가 필요합니다.")
+    os.environ["TRADING_BITGET_PASSWORD"] = pw
+
+    # 이 프로세스의 모드는 프로필로 고정 (다른 프로세스와 완전히 독립)
+    environment = PROFILE
+    profiles = list_profiles(pw)
+    if not profiles.get(environment, False):
+        raise ValueError(
+            f"{inst.label(environment)} API 키가 등록되어 있지 않습니다.\n"
+            f"[API 설정]에서 '{inst.label(environment)} API' 슬롯에 키를 저장하세요."
+        )
+
+    demo = environment == "demo"
+    if environment == "live":
+        logger.warning("★★★ %s — 실제 자금이 사용됩니다 ★★★", env_badge(environment))
+    else:
+        logger.info("%s 인스턴스 — Bitget Demo 환경", env_badge(environment))
+    logger.info("설정=%s · DB=%s · UI=:%d", CONFIG_PATH.name, db_path, UI_PORT)
+
+    creds = _load_credentials(profile=environment)
+    logger.info("API 자격증명 로드 완료 [%s]", env_label(environment))
+
+    await db.init(db_path)
+
+    logger.info("종목: %s → %s (USDT 무기한 선물)", display, symbol)
+
+    logger.info(
+        "연결 프로필=%s, sandbox/demo=%s, key=%s****",
+        environment,
+        demo,
+        (creds.get("key") or "")[:4],
+    )
+
+    margin_mode: str = str(trading.get("margin_mode", "isolated")).lower()
+    if margin_mode not in ("isolated", "cross", "crossed"):
+        margin_mode = "isolated"
+    leverage: int = int(trading.get("leverage", 10))
+
+    rest = BitgetRest(
+        api_key=creds["key"],
+        secret=creds["secret"],
+        passphrase=creds["passphrase"],
+        demo=demo,
+        margin_mode=margin_mode,
+    )
+    # API 키 ↔ 환경 일치 확인 (30017 조기 감지)
+    await rest.verify_credentials()
+    await rest.load_markets()
+    if symbol not in rest.markets:
+        swaps = sorted(
+            m["base"] for m in rest.markets.values()
+            if m.get("swap") and m.get("quote") == "USDT" and m.get("active", True)
+        )
+        hint = ""
+        if demo:
+            hint = (
+                f"\nBitget 데모는 일부 종목만 지원합니다 ({len(swaps)}개).\n"
+                f"지원 종목: {', '.join(swaps)}"
+            )
+        raise ValueError(
+            f"{inst.label(environment)} 환경에 심볼이 없습니다: {symbol}\n"
+            f"[⚙ 설정 → 종목·계정]에서 종목을 바꾸세요 ({CONFIG_PATH.name}).{hint}"
+        )
+    if not paper_mode:
+        await rest.set_position_mode(symbol, hedge=True)
+        # 기본 격리 마진 + 레버리지 적용
+        await rest.set_margin_mode(symbol, margin_mode)
+        await rest.set_leverage(symbol, leverage, margin_mode)
+        logger.info(
+            "계정 모드: hedge · margin=%s · leverage=%dx",
+            rest.margin_mode, leverage,
+        )
+
+    ws = BitgetWS(
+        api_key=creds["key"],
+        secret=creds["secret"],
+        passphrase=creds["passphrase"],
+        demo=demo,
+    )
+    await ws.load_markets()
+    ws.set_symbol(symbol)
+
+    # 전략 로드 (rest 주입)
+    engine_cfg = _build_engine_config(cfg_, rest, symbol)
+    sm = StrategyManager()
+    strategy = sm.load(strategy_name, engine_cfg)
+
+    # WebSocket → market_data + 전략 (async 래퍼)
+    async def _on_ticker(data: Dict[str, Any]) -> None:
+        market_data.on_ticker(data)
+        price = float(data.get("last_price") or 0)
+        if price > 0:
+            await strategy.on_ticker(price, int(time.time() * 1000))
+
+    async def _on_kline(interval: str, candles: list) -> None:
+        market_data.on_kline(interval, candles)
+        await strategy.on_kline(interval, candles)
+
+    async def _on_order(orders: list) -> None:
+        for order in orders:
+            await strategy.on_order_filled(order)
+
+    ws.on_ticker(_on_ticker)
+    ws.on_kline(direction_tf, _on_kline)
+    if entry_tf != direction_tf:
+        ws.on_kline(entry_tf, _on_kline)
+    ws.on_order(_on_order)
+
+    # 텔레그램 — 프로필(실운영/데모)마다 별도 설정.
+    # 봇 토큰이 같으면 같은 채팅으로 발송하고, 명령어 수신은 실운영이 담당(데모는 발송 전용).
+    tg = inst.telegram_effective(PROFILE)
+    tag = inst.badge(PROFILE)           # 메시지 앞에 붙는 인스턴스 표시
+    if tg["enabled"]:
+        tg_notify_cfg(
+            bot_token=tg["token"],
+            chat_ids=tg["chat_ids"],
+            enabled=True,
+            notify_level=tg["notify_level"],
+            tag=tag,
+        )
+        if tg["poll"]:
+            tg_bot_cfg(
+                bot_token=tg["token"],
+                allowed_chat_ids=tg["chat_ids"],
+                rest=rest,
+                tag=tag,
+            )
+        if tg["shared_with"]:
+            logger.info(
+                "텔레그램: 실운영과 같은 봇 → 같은 채팅으로 발송 (%s)%s",
+                ", ".join(tg["chat_ids"]) or "chat_id 없음",
+                "" if tg["poll"] else " · 명령어 수신은 실운영이 담당",
+            )
+        else:
+            logger.info("텔레그램: %s 전용 봇 (chat %s)", tag, ", ".join(tg["chat_ids"]) or "없음")
+
+    update_state(
+        is_running=True, is_paused=False,
+        paper_mode=paper_mode, symbol=symbol, strategy_name=strategy_name,
+        profile=PROFILE,
+        engine_start_time=time.time(),
+    )
+    # 이 프로필 전용 UI(Streamlit)와 상태·명령을 주고받는 브릿지
+    start_bridge()
+
+    info(f"엔진 시작 | {symbol} | {'모의' if paper_mode else '실거래'}", "main")
+    logger.info("엔진 시작 | %s | %s", symbol, "모의" if paper_mode else "실거래")
+
+    tasks = [
+        asyncio.create_task(strategy.start(), name="strategy"),
+        asyncio.create_task(ws.start(), name="ws"),
+        asyncio.create_task(
+            log_worker(LOG_FILE, LOG_LEVEL, await db.get_conn()), name="log"
+        ),
+    ]
+    if tg["enabled"]:
+        tasks.append(asyncio.create_task(tg_notify_wk(), name="tg_notify"))
+        if tg["poll"]:
+            tasks.append(asyncio.create_task(polling_worker(), name="tg_bot"))
+
+    try:
+        await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        error(f"엔진 오류: {exc}", "main")
+        raise
+    finally:
+        try:
+            await strategy.stop()
+        except Exception:
+            pass
+        try:
+            await ws.stop()
+        except Exception:
+            pass
+        update_state(is_running=False)
+        try:
+            from ui.state import publish_now
+            publish_now()  # UI가 즉시 '중지'로 표시하도록 마지막 스냅샷 기록
+        except Exception:
+            pass
+        info("엔진 종료", "main")
+        logger.info("엔진 종료")
+
+
+# ── API 설정 체크 (CLI 직접 실행 시) ──────────────────────────────────────────
+def _check_api_config_cli() -> bool:
+    from utils.crypto import api_config_exists, save_api_config
+
+    if api_config_exists():
+        return True
+
+    logger.warning("Bitget API 설정이 없습니다. 초기 설정을 진행합니다.")
+    print("\n" + "=" * 60)
+    print(f"  Bitget API 초기 설정 ({inst.label(PROFILE)} 슬롯)")
+    print("=" * 60)
+
+    try:
+        import getpass
+        api_key = input("  API Key      : ").strip()
+        secret = getpass.getpass("  Secret Key   : ").strip()
+        passphrase = getpass.getpass("  Passphrase   : ").strip()
+        if not api_key or not secret or not passphrase:
+            print("\n  ❌ 필수 항목이 비어 있습니다.")
+            return False
+
+        enc_pw = getpass.getpass("  암호화 비밀번호 (6자 이상): ").strip()
+        enc_pw2 = getpass.getpass("  비밀번호 확인            : ").strip()
+        if len(enc_pw) < 6 or enc_pw != enc_pw2:
+            print("\n  ❌ 비밀번호 오류")
+            return False
+
+        # 이 프로세스의 프로필(--profile) 슬롯에 저장
+        save_api_config(api_key, secret, passphrase, enc_pw, profile=PROFILE)
+
+        # 이후 엔진이 바로 쓸 수 있도록 환경변수 설정
+        os.environ["TRADING_BITGET_PASSWORD"] = enc_pw
+        print("\n  ✅ API 설정 저장 완료\n")
+        return True
+    except (KeyboardInterrupt, EOFError):
+        print("\n설정 취소")
+        return False
+
+
+# ── 엔트리포인트 ───────────────────────────────────────────────────────────────
+def main() -> None:
+    logger.info("=" * 60)
+    logger.info("Bitget 매매 봇 시작 — %s 인스턴스 (포트 %d)", inst.label(PROFILE), UI_PORT)
+    logger.info("=" * 60)
+
+    if not _check_api_config_cli():
+        logger.error("API 설정이 없습니다. 종료합니다.")
+        sys.exit(1)
+
+    if PAPER_MODE:
+        logger.warning("모의매매 모드 활성 — 실제 주문 없음")
+
+    st_proc = start_streamlit()
+    logger.info("UI: http://localhost:%d", UI_PORT)
+
+    try:
+        asyncio.run(engine_main())
+    except KeyboardInterrupt:
+        logger.info("사용자 중단 (Ctrl+C)")
+    except ValueError as exc:
+        # API 키↔환경 불일치 등 사용자 조치가 필요한 오류
+        from utils.bitget_env_check import is_env_mismatch_error
+        msg = str(exc)
+        logger.error("%s", msg)
+        if is_env_mismatch_error(msg) or "30017" in msg or "API 키" in msg:
+            print(f"\n❌ {msg}\n", flush=True)
+        else:
+            logger.exception("설정 오류: %s", exc)
+        time.sleep(0.5)
+        sys.exit(1)
+    except Exception as exc:
+        logger.exception("엔진 오류: %s", exc)
+        # GUI 서브프로세스에서 로그를 볼 수 있도록 잠시 유지 후 종료
+        time.sleep(0.5)
+        sys.exit(1)
+    finally:
+        if st_proc is not None:
+            st_proc.terminate()
+            try:
+                st_proc.wait(timeout=5)
+            except Exception:
+                st_proc.kill()
+        logger.info("종료 완료")
+
+
+if __name__ == "__main__":
+    main()

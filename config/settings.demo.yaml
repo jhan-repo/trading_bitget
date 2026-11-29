@@ -1,0 +1,58 @@
+api:
+  environment: demo
+  key: ''
+  passphrase: ''
+  secret: ''
+  testnet: true
+database:
+  path: data/trading_demo.db
+grid:
+  base_interval: 0.06
+  basket_sl: 0.0
+  basket_tp: 0.05
+  expand_interval: true
+  expand_ratio: 1.1
+  expand_start: 6
+  initial_lot: 0.01
+  lot_multiplier: 1.2
+  max_entries_per_side: 99
+  spread_stop_threshold: 80
+  stop_reverse_on_trend: false
+  use_long: true
+  use_short: true
+logging:
+  db_log: true
+  file: logs/trading_demo.log
+  level: INFO
+risk:
+  max_loss_pct: 0.3
+  max_reversal_per_day: 3
+  min_price_gap_ticks: 1
+  volatility_pause: false
+  volatility_threshold: 0.05
+strategy:
+  name: strategy_01
+telegram:
+  bot_token: ''
+  chat_id: ''
+  enabled: false
+  notify_level: all
+  report_interval_min: 60
+timeframe:
+  direction_tf: 15m
+  entry_tf: 1m
+trading:
+  initial_direction: long
+  instrument_type: futures
+  investment_usdt: 100.0
+  leverage: 10
+  margin_mode: isolated
+  paper_mode: true
+  symbol: BTC
+trend:
+  confirm_bars: 3
+  exposure_drop_count: 2
+  partial_close_ratio: 0.5
+  swing_lookback: 5
+ui:
+  port: 8502

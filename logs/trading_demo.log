@@ -1,0 +1,8 @@
+2026-11-29 18:56:54,796 [INFO] trading: Logger worker started
+2026-11-29 18:56:54,797 [INFO] trading: [StrategyManager] 전략 로드: strategy_01
+2026-11-29 18:56:54,801 [INFO] trading: [main] 엔진 시작 | BTC/USDT:USDT | 모의
+2026-11-29 18:56:54,802 [INFO] trading: [BasketManager] [BTC/USDT:USDT] 바스켓 #1 시작
+2026-11-29 18:56:54,803 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 전략 시작 paper=True leverage=10x lot=0.01 interval=6.0%
+2026-11-29 18:56:54,803 [INFO] trading: [OrderManager] [BTC/USDT:USDT] LONG open qty=0.01 price=market [paper]
+2026-11-29 18:56:54,803 [INFO] trading: [OrderManager] [BTC/USDT:USDT] SHORT open qty=0.01 price=market [paper]
+2026-11-29 18:56:54,804 [INFO] trading: [Strategy01] [BTC/USDT:USDT] 최초 양방향 진입 lot=0.01

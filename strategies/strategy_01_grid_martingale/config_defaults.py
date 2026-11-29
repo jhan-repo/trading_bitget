@@ -1,0 +1,59 @@
+"""
+종목 유형별 기본값 정의
+- futures: USDT 무기한 선물 (TQQQUSDT, BTCUSDT 등 포함)
+- cfd: 별도 TradFi/CFD 상품 (필요 시 instrument_type 수동 지정)
+"""
+from __future__ import annotations
+
+from typing import Dict, Any
+
+
+# 기본 CFD 파라미터 (instrument_type=cfd 수동 지정 시)
+CFD_DEFAULTS: Dict[str, Any] = {
+    "initial_lot": 0.01,
+    "lot_multiplier": 1.2,
+    "base_interval": 0.06,
+    "basket_tp": 0.05,
+    "max_entries_per_side": 99,
+    "expand_interval": True,
+    "expand_start": 6,
+    "expand_ratio": 1.1,
+    "use_long": True,
+    "use_short": True,
+    "stop_reverse_on_trend": False,
+    "basket_sl": 0.0,
+    "spread_stop_threshold": 80,
+}
+
+# 기본 선물 파라미터 (TQQQ, BTC 등 USDT 무기한)
+FUTURES_DEFAULTS: Dict[str, Any] = {
+    "initial_lot": None,          # 투자금 기준 계산
+    "lot_multiplier": 1.2,
+    "base_interval": 0.06,
+    "basket_tp": 0.05,
+    "max_entries_per_side": 99,
+    "expand_interval": True,
+    "expand_start": 6,
+    "expand_ratio": 1.1,
+    "use_long": True,
+    "use_short": True,
+    "stop_reverse_on_trend": False,
+    "basket_sl": 0.0,
+    "spread_stop_threshold": 100,
+}
+
+
+def detect_instrument_type(symbol: str) -> str:
+    """
+    종목 유형 자동 감지.
+    Bitget TQQQUSDT 등은 USDT 무기한 선물이므로 기본값 'futures'.
+    CFD가 필요하면 settings에서 instrument_type: cfd 로 지정.
+    """
+    _ = symbol  # 현재는 심볼과 무관하게 futures (USDT perp)
+    return "futures"
+
+
+def get_defaults(symbol: str, instrument_type: str = "auto") -> Dict[str, Any]:
+    if instrument_type == "auto":
+        instrument_type = detect_instrument_type(symbol)
+    return CFD_DEFAULTS.copy() if instrument_type == "cfd" else FUTURES_DEFAULTS.copy()
