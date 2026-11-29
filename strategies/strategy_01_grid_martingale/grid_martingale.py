@@ -211,6 +211,7 @@ class GridMartingaleStrategy(BaseStrategy):
             lot_multiplier=float(self.lot_multiplier),
             min_order_qty=self._min_order_qty(),
             qty_step=self._qty_step(),
+            auto_reentry=True,
         )
         first = (f"first={self.first_entry_usdt}USDT" if self.first_entry_usdt > 0
                  else f"lot={self.initial_lot}")
@@ -288,6 +289,15 @@ class GridMartingaleStrategy(BaseStrategy):
             shared.update_state(cmd_resume=False, is_paused=False)
             if self._risk:
                 self._risk.resume()
+
+        reentry_cmd = shared.normalize_on_off(getattr(st, "cmd_auto_reentry", ""))
+        if reentry_cmd:
+            enabled = reentry_cmd == "on"
+            shared.update_state(cmd_auto_reentry="", auto_reentry=enabled)
+            async_logger.info(
+                f"[{self.symbol}] 청산 후 자동 재진입 {'ON' if enabled else 'OFF'}",
+                "Strategy01",
+            )
 
         if st.cmd_close_all:
             shared.update_state(cmd_close_all=False, cmd_close_all_confirmed=False)
@@ -1100,7 +1110,13 @@ class GridMartingaleStrategy(BaseStrategy):
             self._warn_sent = False
             async_logger.info(f"[{self.symbol}] 바스켓 청산 result={result}", "Strategy01")
 
-            if restart and shared.get_state().is_paused:
+            cur = shared.get_state()
+            if restart and (cur.is_paused or not getattr(cur, "auto_reentry", True)):
+                if not getattr(cur, "auto_reentry", True):
+                    async_logger.info(
+                        f"[{self.symbol}] 청산 후 자동 재진입 OFF — 대시보드에서 방향을 고를 때까지 대기",
+                        "Strategy01",
+                    )
                 restart = False
             if restart:
                 if self._trend_detector and result != "manual":

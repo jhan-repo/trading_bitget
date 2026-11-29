@@ -326,6 +326,42 @@ def test_margin_mode_command_travels_over_ui_bridge(tmp_path, monkeypatch) -> No
     assert shared.normalize_margin_mode("zzz") == ""
 
 
+def test_auto_reentry_off_waits_after_basket_close(env) -> None:
+    """체크박스로 자동 재진입을 끄면 청산 뒤 대시보드 대기 상태로 멈춘다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t10.db"))
+        rest = FakeRest()
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_auto_reentry="off", cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert shared.get_state().auto_reentry is False
+
+            # 스탑 청산 유도 (기존 테스트와 동일하게 수익→되돌림)
+            ts = 1
+            for p in (59800.0, 59900.0):
+                rest.price = p
+                await strat.on_ticker(p, ts)
+                ts += 1
+            rest.price = 59800.0
+            await strat.on_ticker(59800.0, ts)
+
+            await _wait_for(lambda: any(c["trade"] == "close" for c in rest.calls))
+            await _wait_for(lambda: strat._awaiting_entry)
+            # 재진입 주문이 나가지 않아야 한다
+            assert sum(1 for c in rest.calls if c["trade"] == "open") == 1
+            assert shared.get_state().awaiting_entry is True
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
 def test_first_entry_amount_too_small_is_rejected(env) -> None:
     async def scenario() -> None:
         await db.init(str(env / "t5.db"))

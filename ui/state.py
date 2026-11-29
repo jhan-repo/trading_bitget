@@ -84,6 +84,7 @@ class SharedState:
     lot_multiplier: float = 1.2         # 마틴게일 배수 (대시보드 안내용)
     qty_step: float = 0.0               # 거래소 수량 최소 단위 (예: BTC 0.0001, 0=알 수 없음)
     min_order_qty: float = 0.0          # 거래소 최소 주문 수량 (대시보드 안내용, 0=알 수 없음)
+    auto_reentry: bool = True           # 바스켓 전량 청산 후 자동 재진입. False 면 대기 상태로 멈춤
 
     # ── 오늘 통계 ─────────────────────────────
     today_realized_pnl: float = 0.0
@@ -109,6 +110,7 @@ class SharedState:
     cmd_start_short: bool = False
     cmd_first_entry_usdt: float = 0.0   # 시작 명령과 함께 오는 첫 진입 금액(USDT). 0 = 지정 없음
     cmd_margin_mode: str = ""           # 시작 명령과 함께 오는 마진 모드 isolated|crossed. '' = 변경 없음
+    cmd_auto_reentry: str = ""          # 자동 재진입 on|off. '' = 변경 없음
 
     # ── 에러 메시지 ───────────────────────────
     last_error: str = ""
@@ -129,8 +131,7 @@ _CMD_KEYS = (
     "cmd_start_long", "cmd_start_short",
 )
 _CMD_VALUE_KEYS = ("cmd_first_entry_usdt",)   # 값을 싣는 명령 (0 이하는 무시)
-_CMD_STR_KEYS = ("cmd_margin_mode",)          # 문자열 값을 싣는 명령 (빈 값은 무시)
-_MARGIN_MODES = ("isolated", "crossed")
+_CMD_STR_KEYS = ("cmd_margin_mode", "cmd_auto_reentry")  # 문자열 값을 싣는 명령 (빈 값은 무시)
 
 
 def normalize_margin_mode(value: Any) -> str:
@@ -141,6 +142,25 @@ def normalize_margin_mode(value: Any) -> str:
     if v in ("cross", "crossed"):
         return "crossed"
     return ""
+
+
+def normalize_on_off(value: Any) -> str:
+    """on|off 로 정규화. 알 수 없으면 ''."""
+    v = str(value or "").strip().lower()
+    if v in ("on", "1", "true", "yes"):
+        return "on"
+    if v in ("off", "0", "false", "no"):
+        return "off"
+    return ""
+
+
+def _normalize_cmd_str(key: str, value: Any) -> str:
+    if key == "cmd_margin_mode":
+        return normalize_margin_mode(value)
+    if key == "cmd_auto_reentry":
+        return normalize_on_off(value)
+    v = str(value or "").strip()
+    return v
 _STALE_SEC = 6.0
 _ui_cache: Dict[str, Any] = {"mtime": 0.0, "state": None}
 
@@ -198,9 +218,9 @@ def _apply_commands() -> None:
             if v > 0:
                 setattr(_state, k, v)
         for k in _CMD_STR_KEYS:
-            mm = normalize_margin_mode(cmds.get(k))
-            if mm:
-                setattr(_state, k, mm)
+            v = _normalize_cmd_str(k, cmds.get(k))
+            if v:
+                setattr(_state, k, v)
 
 
 def publish_now() -> None:
@@ -279,9 +299,9 @@ def update_state(**kwargs: Any) -> None:
             if v > 0:
                 cmds[k] = v
         for k in _CMD_STR_KEYS:
-            mm = normalize_margin_mode(kwargs.get(k))
-            if mm:
-                cmds[k] = mm
+            v = _normalize_cmd_str(k, kwargs.get(k))
+            if v:
+                cmds[k] = v
         if cmds:
             path = _cmd_path()
             try:

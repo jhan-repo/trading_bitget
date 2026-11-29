@@ -38,6 +38,19 @@ if st.session_state.get("confirm_close"):
     if c2.button("취소"):
         st.session_state["confirm_close"] = False
 
+_ctrl = get_state()
+_no_reentry = st.checkbox(
+    "모두 청산되면 자동 재진입하지 않음",
+    value=not bool(getattr(_ctrl, "auto_reentry", True)),
+    key="dash_no_auto_reentry",
+    help="켜면 익절·손절·따라가는 스탑으로 전량 청산된 뒤 자동으로 다시 들어가지 않고, "
+         "대시보드에서 방향을 다시 고를 때까지 대기합니다. "
+         "(전체 청산 버튼은 원래부터 재진입하지 않습니다.)",
+)
+if _no_reentry != (not bool(getattr(_ctrl, "auto_reentry", True))):
+    update_state(cmd_auto_reentry="off" if _no_reentry else "on")
+    st.toast("청산 후 자동 재진입을 껐습니다." if _no_reentry else "청산 후 자동 재진입을 켰습니다.")
+
 st.divider()
 
 # ── 자동 갱신 (fragment) — while True/st.rerun 루프는 Connection error 유발 ──
@@ -80,7 +93,12 @@ def render_live():
         st.info("런처에서 이 인스턴스를 실행한 뒤, 여기서 첫 진입 방향을 고르고 시작하세요.")
     elif awaiting:
         st.subheader("첫 진입")
-        st.caption("선택한 방향 한쪽만 먼저 진입합니다. 이후 바스켓 청산 뒤에는 방향판단 TF 추세로 자동 재진입합니다.")
+        if getattr(s, "auto_reentry", True):
+            st.caption("선택한 방향 한쪽만 먼저 진입합니다. 바스켓 청산 뒤에는 방향판단 TF 추세로 자동 재진입합니다. "
+                       "(위 체크박스로 끌 수 있습니다.)")
+        else:
+            st.caption("선택한 방향 한쪽만 먼저 진입합니다. 청산 후 자동 재진입은 꺼져 있어, "
+                       "모두 청산되면 여기서 다시 시작해야 합니다.")
         direction = st.radio(
             "방향",
             ["long", "short"],
