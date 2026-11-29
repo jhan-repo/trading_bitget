@@ -38,7 +38,6 @@ class BitgetWS:
         self._demo = demo
 
         self._symbol: str = ""
-        self._uta: bool = False
         self._timeframes: List[str] = []
         self._ticker_cb: Optional[TickerCallback] = None
         self._kline_cbs: Dict[str, KlineCallback] = {}   # interval → callback
@@ -51,10 +50,6 @@ class BitgetWS:
 
     def set_symbol(self, symbol: str) -> None:
         self._symbol = symbol
-
-    def set_uta(self, uta: bool) -> None:
-        """UTA 계정이면 주문 채널을 UTA(v3) 로 구독한다."""
-        self._uta = bool(uta)
 
     def on_ticker(self, cb: TickerCallback) -> None:
         self._ticker_cb = cb
@@ -137,8 +132,7 @@ class BitgetWS:
         from utils.bitget_env_check import is_env_mismatch_error, mismatch_help
         while self._running:
             try:
-                params = {"uta": True} if self._uta else {}
-                orders = await self._exchange.watch_orders(self._symbol, params=params)
+                orders = await self._exchange.watch_orders(self._symbol, params={"uta": True})
                 if self._order_cb and orders:
                     normalized = [self._norm_order(o) for o in orders]
                     await self._order_cb(normalized)

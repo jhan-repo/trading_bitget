@@ -23,9 +23,10 @@ from strategies.strategy_01_grid_martingale.even_break import (
     ratchet_stop,
     trail_armed,
 )
+from core.exchange.bitget_ws_trade import OrderOutcomeUnknown
 from core.exchange.order_norm import has_fill, is_bot_order, is_terminal
 from core.order.order_manager import OrderManager
-from core.order.limit_order_grid import LimitOrderGrid
+from core.order.virtual_grid import VirtualGrid
 from core.order.position_tracker import PositionTracker
 from core.risk.risk_manager import RiskManager
 from core.data.market_data import get_candles
@@ -34,6 +35,13 @@ from ui import state as shared
 
 # 체결 직후 거래소 포지션 조회는 반영이 늦을 수 있어, 이 시간 안에는 동기화하지 않는다.
 _SYNC_QUIET_SEC = 1.5
+# 거래소 포지션을 주기적으로 맞추는 간격(초). 봉 마감 때 하던 동기화를 대신한다
+# (수동 주문·청산·부분 체결로 로컬 평균가/수량이 어긋나도 그리드 가격이 곧 바로잡힌다).
+_SYNC_INTERVAL_SEC = 5.0
+# 그리드 추가 진입: 한 번 시도한 뒤 다시 시도하기까지 최소 간격(초). 주문 거절 시 틱마다 REST 를 두드리지 않게 한다.
+_GRID_RETRY_SEC = 0.5
+# post_only 지정가가 이 시간 안에 체결되지 않으면 취소하고, 아직 가격이 그리드 밖이면 새로 낸다.
+_GRID_MAKER_TIMEOUT_SEC = 2.0
 
 
 class GridMartingaleStrategy(BaseStrategy):
@@ -96,7 +104,6 @@ class GridMartingaleStrategy(BaseStrategy):
             * 3_600_000
         )
         self._entry_bar_ts: int = 0
-        self._pending_entry_bar: bool = False
         self._bar_close: float = 0.0
         self._prev_bar_close: float = 0.0
         self._funding_ts: int = 0
@@ -113,8 +120,8 @@ class GridMartingaleStrategy(BaseStrategy):
         # 컴포넌트 (start() 에서 주입)
         self._rest: Any = None
         self._order_mgr: Optional[OrderManager] = None
-        self._long_grid: Optional[LimitOrderGrid] = None
-        self._short_grid: Optional[LimitOrderGrid] = None
+        self._long_grid: Optional[VirtualGrid] = None
+        self._short_grid: Optional[VirtualGrid] = None
         self._tracker: Optional[PositionTracker] = None
         self._risk: Optional[RiskManager] = None
         self._basket: Optional[BasketManager] = None
@@ -125,6 +132,11 @@ class GridMartingaleStrategy(BaseStrategy):
 
         # 실주문 추적
         self._pending: Dict[str, str] = {"long": "", "short": ""}  # 미체결 추가진입 주문
+        self._pending_at: Dict[str, float] = {"long": 0.0, "short": 0.0}   # 미체결 주문을 낸 시각
+        self._grid_busy: Dict[str, bool] = {"long": False, "short": False}  # 추가 진입 처리 중
+        self._grid_next_try: Dict[str, float] = {"long": 0.0, "short": 0.0}  # 다음 시도 가능 시각
+        self._next_sync_at: float = 0.0      # 다음 주기적 포지션 동기화 시각
+        self._sync_busy: bool = False
         self._basket_open: bool = False
         self._cycling: bool = False          # 바스켓 청산/재시작 진행 중 (재진입 방지)
         self._last_fill_ts: float = 0.0
@@ -189,12 +201,8 @@ class GridMartingaleStrategy(BaseStrategy):
             symbol=self.symbol,
             basket_id=basket_id,
         )
-        self._long_grid = LimitOrderGrid(
-            rest=self._rest, symbol=self.symbol, side="long", leverage=self.leverage
-        )
-        self._short_grid = LimitOrderGrid(
-            rest=self._rest, symbol=self.symbol, side="short", leverage=self.leverage
-        )
+        self._long_grid = VirtualGrid(side="long", leverage=self.leverage)
+        self._short_grid = VirtualGrid(side="short", leverage=self.leverage)
 
         self.is_active = True
 
@@ -227,16 +235,16 @@ class GridMartingaleStrategy(BaseStrategy):
     async def stop(self) -> None:
         self.is_active = False
         try:
-            if self._long_grid:
-                await self._long_grid.cancel_all()
-            if self._short_grid:
-                await self._short_grid.cancel_all()
             if self._order_mgr:
                 for side, oid in self._pending.items():
                     if oid:
                         await self._order_mgr.cancel(oid)
         except Exception as exc:
             async_logger.warning(f"중지 중 주문 취소 오류: {exc}", "Strategy01")
+        for grid in (self._long_grid, self._short_grid):
+            if grid:
+                grid.disarm()
+        shared.update_state(long_grid_price=0.0, short_grid_price=0.0)
         shared.update_state(is_running=False)
         async_logger.info(f"[{self.symbol}] 전략 중지 (열린 포지션은 그대로 유지됩니다)", "Strategy01")
 
@@ -536,6 +544,13 @@ class GridMartingaleStrategy(BaseStrategy):
             if side == "long":
                 return await self._order_mgr.open_long(lot, price, use_maker=maker)
             return await self._order_mgr.open_short(lot, price, use_maker=maker)
+        except OrderOutcomeUnknown as exc:
+            # 체결됐는지 모른다 — 거래소 포지션으로 확정한다 (재전송하지 않음)
+            async_logger.error(f"[{self.symbol}] {side} 진입 결과 불명: {exc}", "Strategy01")
+            shared.set_error(f"{side} 진입 결과 불명 — 포지션을 재확인합니다")
+            self._last_fill_ts = 0.0
+            self._spawn(self._sync_positions(force=True))
+            return None
         except Exception as exc:
             shared.set_error(f"{side} 진입 주문 실패: {exc}")
             return None
@@ -571,7 +586,8 @@ class GridMartingaleStrategy(BaseStrategy):
             else:
                 self._on_unfilled_terminal(order)
         elif order.get("trade_side") == "open" and order.get("hold_side") in ("long", "short"):
-            self._pending[order["hold_side"]] = oid  # 지정가 미체결 — 다음 봉에서 재확인
+            self._pending[order["hold_side"]] = oid  # 지정가 미체결 — 타임아웃 시 틱에서 재확인
+            self._pending_at[order["hold_side"]] = time.time()
 
     def _on_unfilled_terminal(self, order: Dict[str, Any]) -> None:
         oid = str(order.get("order_id") or "")
@@ -628,14 +644,6 @@ class GridMartingaleStrategy(BaseStrategy):
             f"avg={price} fee={fee:.6f} {'maker' if is_maker else 'taker'} id={order_id}",
             "Strategy01",
         )
-
-        # 그리드 체결 처리 → 다음 레벨 등록
-        if self._long_grid and self._long_grid.is_grid_order(order_id):
-            await self._long_grid.on_filled(order_id)
-            await self._register_next_grid("long", price)
-        if self._short_grid and self._short_grid.is_grid_order(order_id):
-            await self._short_grid.on_filled(order_id)
-            await self._register_next_grid("short", price)
 
         # SharedState 업데이트
         from ui.state import append_order
@@ -734,11 +742,8 @@ class GridMartingaleStrategy(BaseStrategy):
 
         await self._advance_trail_stops(price)
 
-        # 추가 진입은 진입 TF 봉이 하나 닫힐 때마다 한 번만 본다.
-        if self._pending_entry_bar:
-            self._pending_entry_bar = False
-            await self._sync_positions()
-            await self._check_grid_entry(price)
+        # 추가 진입: 내부에 지정한 그리드 가격을 매 틱(200ms) 감시한다. (봉 마감을 기다리지 않음)
+        self._watch_grid(price)
 
     async def on_kline(self, interval: str, candles: List[Dict]) -> None:
         if not self.is_active or not candles or self._awaiting_entry:
@@ -752,7 +757,6 @@ class GridMartingaleStrategy(BaseStrategy):
                 if self._bar_close > 0:
                     self._prev_bar_close = self._bar_close
                 self._entry_bar_ts = ts
-                self._pending_entry_bar = True
             if close > 0:
                 self._bar_close = close
 
@@ -943,11 +947,16 @@ class GridMartingaleStrategy(BaseStrategy):
             return None
         return max(grid_price, ask) if grid_price else ask
 
-    async def _reconcile_pending(self) -> None:
-        """미체결 추가진입 주문을 확인한다. 체결됐으면 반영, 아직 대기 중이면 취소하고 새로 낸다."""
+    async def _reconcile_pending(self, only: Optional[str] = None) -> None:
+        """미체결 추가진입 주문을 확인한다. 체결됐으면 반영, 아직 대기 중이면 취소한다.
+
+        취소된 뒤에도 가격이 그리드 밖이면 다음 틱 감시(`_watch_grid`)가 새로 낸다.
+        """
         if not self._order_mgr:
             return
         for side in ("long", "short"):
+            if only and side != only:
+                continue
             oid = self._pending.get(side)
             if not oid:
                 continue
@@ -964,48 +973,112 @@ class GridMartingaleStrategy(BaseStrategy):
                     await self._process_fill(o)
                 self._pending[side] = ""
 
-    async def _check_grid_entry(self, price: float) -> None:
-        """P&L 기준 추가 진입 여부 체크 (실제 post_only 지정가 주문)"""
-        if not self._tracker or not self._order_mgr:
-            return
-        await self._reconcile_pending()
-        if shared.get_state().is_paused:
-            return
-        st = shared.get_state()
+    def _side_book(self, side: str) -> tuple:
+        """(사용 여부, 수량, 평균가, 진입 횟수, 가상 그리드)"""
+        tr = self._tracker
+        if side == "long":
+            return self.use_long, tr.long_qty, tr.long_avg_price, tr.long_entries, self._long_grid
+        return self.use_short, tr.short_qty, tr.short_avg_price, tr.short_entries, self._short_grid
 
-        for side, enabled, entries, grid in (
-            ("long", self.use_long, st.long_entries, self._long_grid),
-            ("short", self.use_short, st.short_entries, self._short_grid),
-        ):
-            if not enabled or self._adds_blocked(side) or entries >= self.max_entries:
+    def _publish_grid_price(self, side: str, level: float) -> None:
+        """감시 중인 그리드 가격이 바뀔 때만 대시보드용 상태에 반영한다."""
+        key = "long_grid_price" if side == "long" else "short_grid_price"
+        if abs(getattr(shared.get_state(), key, 0.0) - level) > 1e-9:
+            shared.update_state(**{key: level})
+
+    def _watch_grid(self, price: float) -> None:
+        """내부에 지정한 추가 진입 가격을 틱마다 감시한다. 거래소에는 미체결 주문을 올려 두지 않는다.
+
+        가격이 불리한 방향으로 그리드 가격에 닿는 순간 백그라운드로 진입 주문을 낸다.
+        틱 처리(스탑·익절 감시)는 주문 응답을 기다리지 않는다.
+        """
+        if not self._tracker:
+            return
+        if self._cycling or self._awaiting_entry:
+            for side in ("long", "short"):
+                grid = self._long_grid if side == "long" else self._short_grid
+                if grid:
+                    grid.disarm()
+                    self._publish_grid_price(side, 0.0)
+            return
+
+        now = time.time()
+        if now >= self._next_sync_at and not self._sync_busy:
+            self._next_sync_at = now + _SYNC_INTERVAL_SEC
+            self._sync_busy = True
+            self._spawn(self._periodic_sync())
+        paused = shared.get_state().is_paused
+        for side in ("long", "short"):
+            enabled, qty, avg, entries, grid = self._side_book(side)
+            if not grid:
                 continue
+            if enabled and qty > 0 and avg > 0 and entries < self.max_entries:
+                level = grid.arm(avg, self._get_interval_pct(entries + 1))
+            else:
+                grid.disarm()
+                level = 0.0
+            self._publish_grid_price(side, level)
+
+            if self._grid_busy[side]:
+                continue
+            # 지정가(post_only)가 오래 안 잡히면 취소한다. 가격이 아직 그리드 밖이면 다음 틱에 다시 낸다.
             if self._pending.get(side):
+                if now - self._pending_at[side] >= _GRID_MAKER_TIMEOUT_SEC:
+                    self._grid_busy[side] = True
+                    self._spawn(self._grid_reconcile(side))
                 continue
-            loss_pct = self._tracker.get_unrealized_loss_pct(side, price)
-            threshold = self._get_interval_pct(entries + 1)
-            if loss_pct < threshold:
+            if level <= 0 or paused or now < self._grid_next_try[side]:
                 continue
-            avg = st.long_avg_price if side == "long" else st.short_avg_price
-            grid_price = grid.calc_grid_price(avg, threshold) if grid and avg > 0 else None
-            limit = self._maker_price(side, price, grid_price)
+            if self._adds_blocked(side) or not grid.is_hit(price):
+                continue
+            self._grid_busy[side] = True
+            self._spawn(self._grid_entry(side, price))
+
+    async def _grid_entry(self, side: str, price: float) -> None:
+        """그리드 가격 도달 → 추가 진입 주문 (post_only 지정가, 호가를 모르면 시장가)."""
+        try:
+            if (not self._tracker or not self._order_mgr or not self.is_active
+                    or self._cycling or self._awaiting_entry or self._pending.get(side)):
+                return
+            _, _, avg, entries, grid = self._side_book(side)
+            if not grid or avg <= 0 or entries >= self.max_entries:
+                return
+            level = grid.calc_grid_price(avg, self._get_interval_pct(entries + 1))
+            if not grid.is_hit(price, level):
+                return
+            limit = self._maker_price(side, price, level)
             lot = self._get_lot(entries + 1, limit or price)
+            async_logger.info(
+                f"[{self.symbol}] 그리드 {side} #{entries + 1} 도달 level={level:.4f} "
+                f"price={price} → 추가 진입 lot={lot}",
+                "Strategy01",
+            )
             order = await self._safe_open(side, lot, limit, limit is not None)
             await self._commit(order)
+        except Exception as exc:
+            async_logger.error(f"[{self.symbol}] 그리드 {side} 진입 오류: {exc}", "Strategy01")
+        finally:
+            self._grid_busy[side] = False
+            self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
 
-    async def _register_next_grid(self, side: str, avg_price: float) -> None:
-        """체결 후 다음 그리드 레벨 지정가 사전 등록"""
-        st = shared.get_state()
-        if side == "long":
-            entry_no = st.long_entries + 1
-            grid = self._long_grid
-        else:
-            entry_no = st.short_entries + 1
-            grid = self._short_grid
+    async def _periodic_sync(self) -> None:
+        """거래소 포지션과 로컬 장부를 주기적으로 맞춘다 (진행 중인 추가 진입이 없을 때만)."""
+        try:
+            if not any(self._grid_busy.values()) and not self._cycling:
+                await self._sync_positions()
+        except Exception as exc:
+            async_logger.warning(f"[{self.symbol}] 주기 동기화 오류: {exc}", "Strategy01")
+        finally:
+            self._sync_busy = False
 
-        if grid and entry_no <= self.max_entries:
-            interval = self._get_interval_pct(entry_no)
-            lot = self._get_lot(entry_no, grid.calc_grid_price(avg_price, interval))
-            await grid.register_next(avg_price, lot, interval)
+    async def _grid_reconcile(self, side: str) -> None:
+        try:
+            await self._reconcile_pending(side)
+        except Exception as exc:
+            async_logger.error(f"[{self.symbol}] 그리드 {side} 미체결 확인 오류: {exc}", "Strategy01")
+        finally:
+            self._grid_busy[side] = False
+            self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
 
     # ── 추세 전환 대응 ────────────────────────────────────────────────────────
 
@@ -1013,14 +1086,9 @@ class GridMartingaleStrategy(BaseStrategy):
         st = shared.get_state()
 
         if stage == ReverseStage.WARNING and self.stop_reverse_on_trend:
-            # 1단계: 불리한 방향 추가 진입 중지 (그리드 취소)
-            async_logger.info("추세 전환 1단계(경고): 추가 진입 그리드 취소", "Strategy01")
-            if self._trend_detector and self._trend_detector.trend == TrendState.BULLISH:
-                if self._long_grid:
-                    await self._long_grid.cancel_all()
-            else:
-                if self._short_grid:
-                    await self._short_grid.cancel_all()
+            # 1단계: 불리한 방향 추가 진입 중지 (`_adds_blocked` 가 틱 감시를 막고, 대기 중인 지정가는 취소)
+            async_logger.info("추세 전환 1단계(경고): 추가 진입 중지", "Strategy01")
+            await self._reconcile_pending()
 
         elif self.profit_trail and stage in (ReverseStage.CONFIRMED, ReverseStage.FINAL):
             return
@@ -1071,10 +1139,6 @@ class GridMartingaleStrategy(BaseStrategy):
             return
         self._cycling = True
         try:
-            if self._long_grid:
-                await self._long_grid.cancel_all()
-            if self._short_grid:
-                await self._short_grid.cancel_all()
             for side, oid in list(self._pending.items()):
                 if oid:
                     await self._order_mgr.cancel(oid)

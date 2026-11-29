@@ -1,7 +1,8 @@
 # Bitget UTA API 참조
 
 > 공식 문서: https://www.bitget.com/docs/uta/Introduction
-> **UTA(Unified Trading Account) 사용 권장** — Classic Account는 유지보수 모드
+> **UTA(Unified Trading Account) 전용** — 클래식(Classic) 계정은 지원하지 않는다.
+> 시작 시 UTA 계정이 아니면 명확한 오류 메시지와 함께 엔진이 시작되지 않는다.
 
 ## 계정 설정
 
@@ -44,6 +45,36 @@
 - 단일 채널로 스팟·마진·선물 전체 주문 이벤트 수신
 - 주요 필드: `orderId`, `orderStatus`, `holdSide`, `avgPrice`, `feeDetail`
 
+### 4. 주문 전송 전용 연결 (private / trade) — `core/exchange/bitget_ws_trade.py`
+
+연결을 역할별로 분리한다. 시세·체결 푸시가 주문 전송 지연에 섞이지 않게 **주문 전용 연결을 따로** 둔다.
+
+| 연결 | 용도 | 구현 |
+|------|------|------|
+| public | ticker·kline 수신 | `bitget_ws.py` (ccxt.pro) |
+| private (구독) | `order` 채널 체결·취소 이벤트 수신 | `bitget_ws.py` (ccxt.pro) |
+| private (trade) | **주문 전송 전용** — 로그인 후 `place-order` 만 전송, 구독 없음 | `bitget_ws_trade.py` |
+
+- URL: 실운영 `wss://ws.bitget.com/v3/ws/private`, 데모 `wss://wspap.bitget.com/v3/ws/private` (UTA 전용)
+- 로그인: `op: login`, 서명 = `base64(HMAC-SHA256(secret, timestamp + "GET" + "/user/verify"))`
+- 주문: `{"op":"trade","id":..,"category":"usdt-futures","topic":"place-order","args":[{symbol,orderType,qty,side,posSide,clientOid,price?,timeInForce?}]}`
+  - 헤지 모드: 롱 진입 `buy+long`, 숏 진입 `sell+short`, 롱 청산 `sell+long`, 숏 청산 `buy+short`
+  - ACK(`code:"0"`)는 **접수만** 의미한다. 체결·수수료는 REST `fetch_order` 로 확정 (기존과 동일)
+- 연결은 미리 맺어 두고 15초마다 `ping`/`pong`, 끊기면 지수 백오프(0.5→5초)로 재연결
+
+**안전 규칙**
+| 상황 | 동작 |
+|------|------|
+| WS 미연결·로그인 전·응답 끊김 | 아무것도 보내지 않고 **REST 로 전송** |
+| 거래소가 명확히 거절(예: 증거금 부족) | 오류로 처리 — 같은 주문을 REST 로 다시 보내지 않음 |
+| ACK 시간초과·전송 중 끊김·`40010/40725/45001` (결과 불명) | `clientOid` 로 거래소 조회 → 있으면 그 주문 사용 |
+| ↳ 조회해도 없음 + **진입** 주문 | 재전송하지 않음(이중 진입 방지) → 거래소 포지션 즉시 재동기화 |
+| ↳ 조회해도 없음 + **청산** 주문 | 같은 `clientOid` 로 REST 재전송 (포지션 보호 우선) |
+
+- 모든 주문 ACK 왕복 시간(ms)이 로그에 남는다: `WS 주문 ACK 23ms ...`
+- 설정 `execution.ws_order: false` 로 끄면 항상 REST 로 주문한다.
+- 취소(`cancel`)는 지연에 덜 민감해 REST 를 쓴다.
+
 ## 지원 타임프레임
 
 | 구분 | Crypto 선물 | TradFi (TQQQ 등) |
@@ -55,18 +86,20 @@
 
 ## 주문 파라미터 (hedge_mode)
 
+UTA(v3) 형식. 마진 모드는 주문이 아니라 레버리지 설정(`set-leverage`)에서 정한다.
+
 ```python
 # 롱 추가 진입 (Maker 보장)
 {
-    "symbol":      "TQQQ",
+    "category":    "usdt-futures",
+    "symbol":      "BTCUSDT",
     "side":        "buy",
-    "tradeSide":   "open",
-    "holdSide":    "long",
+    "posSide":     "long",        # 헤지 모드: 방향 명시
     "orderType":   "limit",
     "timeInForce": "post_only",   # Maker 0.02% 보장
-    "price":       "72.45",
-    "size":        "0.0144",
-    "marginMode":  "isolated",
+    "price":       "72450.0",
+    "qty":         "0.0144",
+    "clientOid":   "tb_...",      # 이 봇의 주문 식별자 (접두사 tb_)
 }
 
 # 긴급 청산 fallback

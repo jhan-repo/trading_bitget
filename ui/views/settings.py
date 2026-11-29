@@ -372,7 +372,7 @@ with tab3:
     if direction_tf == "custom":
         direction_tf = st.text_input("커스텀 방향판단 TF (예: 20m)", "20m")
 
-    entry_tf = st.selectbox("진입 TF (주문 타이밍)", tf_opts, index=e_idx)
+    entry_tf = st.selectbox("진입 TF (재진입 방향 보조, 추가 진입은 실시간 감시)", tf_opts, index=e_idx)
     if entry_tf == "custom":
         entry_tf = st.text_input("커스텀 진입 TF (예: 3m)", "3m")
 

@@ -462,3 +462,177 @@ def test_existing_exchange_position_is_adopted_at_start(env) -> None:
             await db.close()
 
     asyncio.run(scenario())
+
+
+def test_grid_add_entry_fires_on_tick_without_bar_close(env) -> None:
+    """추가 진입은 봉 마감이 아니라 ticker 로 그리드 가격에 닿는 즉시 나간다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t11.db"))
+        rest = FakeRest()
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+
+            # 내부에 지정된 그리드 가격 (레버리지 1, 간격 6%) — 거래소에는 미체결 주문이 없다
+            avg = strat._tracker.long_avg_price
+            level = avg * (1 - 0.06)
+            await strat.on_ticker(avg, 1)
+            assert strat._long_grid.level == pytest.approx(level)
+            assert shared.get_state().long_grid_price == pytest.approx(level)
+            assert len(rest.calls) == 1
+
+            # 아직 그리드 위 → 주문 없음 (kline 은 한 번도 오지 않았다)
+            rest.price = level + 50
+            await strat.on_ticker(level + 50, 2)
+            await asyncio.sleep(0.1)
+            assert len(rest.calls) == 1
+
+            # 1분 안에 급락해 그리드 가격을 뚫으면 그 틱에 바로 진입
+            rest.price = level - 100
+            await strat.on_ticker(level - 100, 3)
+            await _wait_for(lambda: len(rest.calls) >= 2)
+            call = rest.calls[1]
+            assert call["hold"] == "long" and call["trade"] == "open" and call["side"] == "buy"
+            assert call["qty"] == pytest.approx(strat._get_lot(2))
+            await _wait_for(lambda: strat._tracker.long_entries == 2)
+
+            # 평균가가 낮아져 다음 그리드가 멀어졌으므로 같은 가격에서 중복 진입하지 않는다
+            await strat.on_ticker(level - 100, 4)
+            await asyncio.sleep(0.8)
+            await strat.on_ticker(level - 100, 5)
+            await asyncio.sleep(0.2)
+            assert len(rest.calls) == 2
+            assert strat._long_grid.level < level
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_grid_add_entry_uses_post_only_at_best_quote(env) -> None:
+    """호가를 알면 post_only 지정가(최우선 호가 안쪽)로 낸다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t12.db"))
+        rest = FakeRest()
+        rest.pos["short"] = [0.02, 60000.0]            # 숏만 보유한 채 시작
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.short_qty > 0)
+            level = 60000.0 * (1 + 0.06)
+            await strat.on_ticker(60000.0, 1)
+            assert strat._short_grid.level == pytest.approx(level)
+            assert shared.get_state().short_grid_price == pytest.approx(level)
+
+            rest.price = level + 200
+            shared.update_state(bid_price=level + 199, ask_price=level + 201)
+            await strat.on_ticker(level + 200, 2)
+            await _wait_for(lambda: len(rest.calls) >= 1)
+            call = rest.calls[0]
+            assert call["hold"] == "short" and call["side"] == "sell" and call["trade"] == "open"
+            assert call["type"] == "limit" and call["tif"] == "post_only"
+            assert call["price"] == pytest.approx(level + 201)      # max(그리드가, ask)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_grid_is_not_watched_while_paused_or_waiting(env) -> None:
+    async def scenario() -> None:
+        await db.init(str(env / "t13.db"))
+        rest = FakeRest()
+        rest.pos["long"] = [0.01, 60000.0]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            level = 60000.0 * 0.94
+            shared.update_state(is_paused=True)
+            rest.price = level - 100
+            await strat.on_ticker(level - 100, 1)
+            await asyncio.sleep(0.2)
+            assert len(rest.calls) == 0                 # 일시정지 중에는 진입하지 않는다
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_periodic_sync_picks_up_external_position_change(env, monkeypatch) -> None:
+    """봉 마감 동기화가 없어도, 수동 주문 등으로 어긋난 포지션이 주기적으로 맞춰진다."""
+    monkeypatch.setattr(gm, "_SYNC_INTERVAL_SEC", 0.1)
+
+    async def scenario() -> None:
+        await db.init(str(env / "t14.db"))
+        rest = FakeRest()
+        rest.pos["long"] = [0.01, 60000.0]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            await strat.on_ticker(60000.0, 1)
+            rest.pos["long"] = [0.03, 59000.0]               # 거래소에서 수동으로 추가 매수
+            ts = 2
+            end = asyncio.get_event_loop().time() + 3.0
+            while strat._tracker.long_qty < 0.029 and asyncio.get_event_loop().time() < end:
+                await strat.on_ticker(60000.0, ts)
+                ts += 1
+                await asyncio.sleep(0.05)
+            assert strat._tracker.long_qty == pytest.approx(0.03)
+            assert strat._tracker.long_avg_price == pytest.approx(59000.0)
+            # 그리드 가격도 새 평균가 기준으로 바뀐다
+            await strat.on_ticker(60000.0, ts)
+            assert strat._long_grid.level == pytest.approx(59000.0 * 0.94)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_unknown_order_outcome_resyncs_position_instead_of_resending(env) -> None:
+    """WS 주문 결과를 확인하지 못하면 재전송하지 않고, 거래소 포지션으로 장부를 확정한다."""
+    from core.exchange.bitget_ws_trade import OrderOutcomeUnknown
+
+    async def scenario() -> None:
+        await db.init(str(env / "t15.db"))
+        rest = FakeRest()
+        rest.pos["long"] = [0.01, 60000.0]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            await strat.on_ticker(60000.0, 1)
+            await asyncio.sleep(0.2)                         # 첫 주기 동기화가 끝나길 기다린다
+            level = 60000.0 * 0.94
+            # 주문은 실제로 체결됐지만(거래소 포지션 증가) 응답을 못 받은 상황
+            rest.pos["long"] = [0.022, 58000.0]
+            rest.fail_next_order = OrderOutcomeUnknown("ACK 시간초과")
+            rest.price = level - 100
+            await strat.on_ticker(level - 100, 2)
+            await _wait_for(lambda: strat._tracker.long_qty > 0.021)
+            assert strat._tracker.long_avg_price == pytest.approx(58000.0)
+            assert len(rest.calls) == 0                      # 같은 주문을 다시 보내지 않았다
+            assert "결과 불명" in shared.get_state().last_error
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())

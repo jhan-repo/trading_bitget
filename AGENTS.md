@@ -20,6 +20,7 @@ asyncio 트레이딩 엔진 + Streamlit UI 구조. CFD(TradFi)·Crypto 선물 �
 - 단위 테스트: 전략 로직(`strategies/`)과 계산 함수(`backtest/`)는 pytest 필수
 
 ## 계정 / 주문 설정 (Bitget UTA)
+- **UTA(통합 계정) 전용** — 클래식 계정 코드·분기는 두지 않는다. 시작 시 UTA 가 아니면 엔진이 시작되지 않는다
 - `holdMode: hedge_mode` 필수 (롱·숏 동시 보유)
 - `marginMode: isolated`, `instType: usdt-futures`
 - 그리드 추가 진입: `orderType=limit, timeInForce=post_only` (Maker 0.02% 보장)

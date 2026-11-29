@@ -267,10 +267,10 @@ async def engine_main() -> None:
         demo=demo,
         margin_mode=margin_mode,
     )
-    # API 키 ↔ 환경 일치 확인 (30017 조기 감지) + 계정 유형(UTA/클래식) 감지
+    # UTA 계정 확인 + API 키 ↔ 환경 일치 확인 (30017 조기 감지). 클래식 계정은 지원하지 않는다.
     await rest.verify_credentials()
     await rest.load_markets()
-    account_type = "UTA" if rest.is_uta else "클래식"
+    account_type = "UTA"
     logger.info("계정 유형: %s", account_type)
 
     # API 키 권한(읽기 전용 / 쓰기) 확인 — 주문 가능한 키가 아니면 시작하지 않는다
@@ -333,7 +333,24 @@ async def engine_main() -> None:
     )
     await ws.load_markets()
     ws.set_symbol(symbol)
-    ws.set_uta(rest.is_uta)
+
+    # 주문 전용 WebSocket (private/trade) — 시세(public)·체결 구독(private)과 별도 연결.
+    # 연결이 없거나 끊기면 자동으로 REST 로 주문한다.
+    exec_cfg = cfg_.get("execution", {}) or {}
+    ws_trade = None
+    if bool(exec_cfg.get("ws_order", True)):
+        from core.exchange.bitget_ws_trade import BitgetWsTrade
+        ws_trade = BitgetWsTrade(
+            api_key=creds["key"],
+            secret=creds["secret"],
+            passphrase=creds["passphrase"],
+            demo=demo,
+            ack_timeout=float(exec_cfg.get("ws_ack_timeout_sec", 2.0)),
+        )
+        rest.attach_ws_trade(ws_trade)
+        logger.info("주문 경로: WebSocket(전용 연결) 우선 · 실패 시 REST 폴백")
+    else:
+        logger.info("주문 경로: REST (execution.ws_order=false)")
 
     # 전략 로드 (rest 주입)
     engine_cfg = _build_engine_config(cfg_, rest, symbol)
@@ -403,7 +420,10 @@ async def engine_main() -> None:
     info(f"엔진 시작 | {symbol} | {env_name} 실주문", "main")
     logger.info("엔진 시작 | %s | %s 실주문", symbol, env_name)
 
-    tasks = [
+    tasks = []
+    if ws_trade is not None:
+        tasks.append(asyncio.create_task(ws_trade.run(), name="ws_trade"))
+    tasks += [
         asyncio.create_task(strategy.start(), name="strategy"),
         asyncio.create_task(ws.start(), name="ws"),
         asyncio.create_task(_balance_poller(rest), name="balance"),
@@ -436,6 +456,11 @@ async def engine_main() -> None:
             await ws.stop()
         except Exception:
             pass
+        if ws_trade is not None:
+            try:
+                await ws_trade.stop()
+            except Exception:
+                pass
         update_state(is_running=False)
         try:
             from ui.state import publish_now

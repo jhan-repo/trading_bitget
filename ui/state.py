@@ -41,6 +41,7 @@ class SharedState:
     long_unrealized_pnl: float = 0.0
     long_margin: float = 0.0
     long_entries: int = 0           # 추가 진입 횟수
+    long_grid_price: float = 0.0    # 내부 감시 중인 롱 추가 진입 가격 (0 = 없음)
 
     # ── 숏 포지션 ─────────────────────────────
     short_qty: float = 0.0
@@ -49,6 +50,7 @@ class SharedState:
     short_unrealized_pnl: float = 0.0
     short_margin: float = 0.0
     short_entries: int = 0
+    short_grid_price: float = 0.0   # 내부 감시 중인 숏 추가 진입 가격 (0 = 없음)
 
     # ── 바스켓 ────────────────────────────────
     basket_pnl: float = 0.0         # 합산 미실현 P&L
@@ -73,7 +75,7 @@ class SharedState:
     paper_mode: bool = False        # 과거 호환용 — 항상 실주문이므로 False
     api_permission: str = ""        # write(주문 가능) | read(읽기 전용) | unknown
     api_permission_source: str = ""  # account_info | probe
-    account_type: str = ""          # UTA | 클래식
+    account_type: str = ""          # UTA (클래식 계정은 지원하지 않음)
     profile: str = ""               # live | demo (독립 인스턴스 식별)
     symbol: str = ""
     strategy_name: str = "strategy_01"

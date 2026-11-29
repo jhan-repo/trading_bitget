@@ -6,6 +6,9 @@ api:
   testnet: false
 database:
   path: data/trading.db
+execution:
+  ws_order: true
+  ws_ack_timeout_sec: 2.0
 grid:
   base_interval: 0.06
   basket_sl: 0.15

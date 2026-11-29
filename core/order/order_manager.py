@@ -10,19 +10,34 @@ import asyncio
 import uuid
 from typing import Optional, Dict, Any, Tuple
 
+from ccxt.base.errors import OrderNotFound
+
 from core.exchange.bitget_rest import BitgetRest
 from core.exchange.order_norm import BOT_CLIENT_PREFIX, has_fill, is_terminal
 from core.data import database as db
 from logger import async_logger
 
-_MARKET_POLL_TRIES = 12      # 시장가 체결 확인 최대 횟수
-_POLL_DELAY = 0.25           # 초
+_MARKET_POLL_TRIES = 14      # 시장가 체결 확인 최대 횟수
+_POLL_DELAY = 0.25           # 초 (상한)
 _FEE_RETRY_TRIES = 3         # 체결됐는데 수수료가 비어 있을 때 재조회 횟수
+_NOT_FOUND_RETRIES = 5       # 접수 직후 주문 조회가 '없음'으로 나올 때(WS 주문 ACK 직후) 재조회 횟수
+
+
+def _poll_delay(i: int) -> float:
+    """체결 확인 대기: 초반엔 짧게(50ms→…), 이후 0.25초. 체결이 빠른 시장가의 반영 지연을 줄인다."""
+    return min(_POLL_DELAY, 0.05 * (i + 1))
 
 
 def _is_insufficient_margin(exc: BaseException) -> bool:
     msg = str(exc)
     return "25203" in msg or "insufficient margin" in msg.lower()
+
+
+def _is_order_not_found(exc: BaseException) -> bool:
+    if isinstance(exc, OrderNotFound):
+        return True
+    msg = str(exc).lower()
+    return "43001" in msg or "order does not exist" in msg or "order not found" in msg
 
 
 class OrderManager:
@@ -171,14 +186,25 @@ class OrderManager:
         """거래소에서 주문을 조회해 확정 값을 만든다."""
         hold_side, trade_side = self._meta.get(order_id, ("", ""))
         tries = _MARKET_POLL_TRIES if wait_terminal else 1
+        missing_left = _NOT_FOUND_RETRIES
         order: Dict[str, Any] = {}
-        for i in range(tries):
-            order = await self._rest.fetch_order(
-                order_id, self.symbol, hold_side=hold_side, trade_side=trade_side
-            )
-            if is_terminal(order) or i == tries - 1:
+        i = 0
+        while True:
+            try:
+                order = await self._rest.fetch_order(
+                    order_id, self.symbol, hold_side=hold_side, trade_side=trade_side
+                )
+            except Exception as exc:
+                # WS 로 막 접수한 주문은 조회 API 에 반영되기 전일 수 있다 — 잠시 뒤 다시 본다
+                if missing_left > 0 and _is_order_not_found(exc):
+                    missing_left -= 1
+                    await asyncio.sleep(_poll_delay(_NOT_FOUND_RETRIES - missing_left))
+                    continue
+                raise
+            if is_terminal(order) or i >= tries - 1:
                 break
-            await asyncio.sleep(_POLL_DELAY)
+            await asyncio.sleep(_poll_delay(i))
+            i += 1
 
         if is_terminal(order) and has_fill(order) and float(order.get("fee") or 0) <= 0:
             for _ in range(_FEE_RETRY_TRIES):

@@ -25,7 +25,7 @@ Trading Engine (asyncio 단일 이벤트 루프)
   │         ├─ basket_manager.py  (익절·손절)
   │         └─ trend_detector.py  (추세 전환 3단계)
   ├─ OrderManager : 주문 실행 (지정가/시장가)
-  │    └─ limit_order_grid.py (그리드 사전 등록)
+  │    └─ virtual_grid.py (내부 그리드 가격 감시)
   └─ RiskManager  : 마진 손실 한도·강제 청산
 
 비차단 Worker (별도 asyncio Task / Thread)
@@ -76,15 +76,16 @@ trading_bitget/
 │   └── api_config.enc             # AES-256 암호화 API 키
 ├── core/
 │   ├── exchange/
-│   │   ├── bitget_ws.py           # WebSocket (ccxt.pro)
-│   │   └── bitget_rest.py         # REST API
+│   │   ├── bitget_ws.py           # WebSocket 시세(public)·체결 구독(private) (ccxt.pro)
+│   │   ├── bitget_ws_trade.py     # 주문 전용 WebSocket (private/trade) — REST 폴백·clientOid 확정
+│   │   └── bitget_rest.py         # REST API (초기화·조회·WS 불가 시 주문)
 │   ├── data/
 │   │   ├── market_data.py         # 실시간 데이터 SharedState 관리
 │   │   ├── historical.py          # 과거 OHLCV 수집·저장
 │   │   └── database.py            # aiosqlite 핸들러
 │   ├── order/
 │   │   ├── order_manager.py       # 주문 실행·추적
-│   │   ├── limit_order_grid.py    # 그리드 지정가 사전 등록
+│   │   ├── virtual_grid.py        # 내부 그리드 가격 계산·실시간 감시
 │   │   └── position_tracker.py    # 포지션 P&L 계산
 │   └── risk/
 │       └── risk_manager.py        # 손절·마진 한도 관리

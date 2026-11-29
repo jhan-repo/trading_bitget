@@ -196,7 +196,7 @@ trading_bitget/
 │   ├── order/
 │   │   ├── position_tracker.py      # 포지션 추적
 │   │   ├── order_manager.py         # 주문 실행 (실주문 + 거래소 체결값 확인)
-│   │   └── limit_order_grid.py      # 지정가 그리드 관리
+│   │   └── virtual_grid.py          # 내부 그리드 가격 감시 (거래소 미체결 주문 없음)
 │   └── risk/
 │       └── risk_manager.py          # 리스크 한도 체크
 ├── strategies/

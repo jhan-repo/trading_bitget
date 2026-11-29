@@ -28,12 +28,21 @@
 | ~~`trading.paper_mode`~~ | — | 폐지됨. 항상 실제 Bitget(실운영/데모)으로 주문 |
 | `grid.trail_activate_pct` | `0.003` | 따라가는 스탑 가동 최소 수익(평균가 대비). 0이면 즉시 가동 |
 
+## 주문 경로 설정
+
+| 키 | 기본값 | 설명 |
+|----|--------|------|
+| `execution.ws_order` | `true` | 주문을 전용 WebSocket 으로 전송 (끊기면 자동 REST). `false` 면 항상 REST |
+| `execution.ws_ack_timeout_sec` | `2.0` | WS 주문 ACK 대기 시간(초). 넘기면 `clientOid` 로 거래소에 조회해 확정 |
+
+상세: [bitget_api.md](bitget_api.md#4-주문-전송-전용-연결-private--trade--coreexchangebitget_ws_tradepy)
+
 ## 타임프레임 설정
 
 | 키 | 기본값 | 설명 |
 |----|--------|------|
 | `timeframe.direction_tf` | `15m` | 추세 판단 타임프레임 |
-| `timeframe.entry_tf` | `1m` | 진입 타이밍 타임프레임 |
+| `timeframe.entry_tf` | `1m` | 재진입 방향 보조 판단용 (추가 진입은 ticker 실시간 감시라 봉 마감과 무관) |
 
 지원값: `1m` `3m` `5m` `10m` `15m` `30m` `1H` `4H` `6H` `12H` `1D` 또는 커스텀 `Xm`
 

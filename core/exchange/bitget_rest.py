@@ -4,18 +4,26 @@ Bitget REST API 클라이언트 (ccxt 기반)
 
 - 헤지 모드(양방향) 주문: ccxt 규약대로 hedged=True, 청산은 reduceOnly=True
   (ccxt 가 Bitget 의 side 반전 규칙을 처리한다)
-- 계정 유형(UTA / 클래식)은 시작 시 자동 감지해 ccxt 옵션에 고정한다
+- UTA(통합 계정) 전용. 클래식 계정은 지원하지 않는다 (시작 시 `ensure_uta` 가 확인)
 """
 from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from typing import Optional, Dict, Any, List
 
 import ccxt.async_support as ccxt
 
+from core.exchange.bitget_ws_trade import (
+    BitgetWsTrade, OrderOutcomeUnknown, WsOrderRejected, WsTradeUncertain, WsTradeUnavailable,
+)
 from core.exchange.order_norm import BOT_CLIENT_PREFIX, normalize_order
 from utils import api_permission as perm
+
+# WS 주문 결과가 불확실할 때 clientOid 로 주문을 찾아보는 횟수·간격(초)
+_RECOVER_TRIES = 4
+_RECOVER_DELAY = 0.25
 
 
 class BitgetRest:
@@ -29,6 +37,7 @@ class BitgetRest:
         options: Dict[str, Any] = {
             "defaultType": "swap",
             "defaultSubType": "linear",
+            "uta": True,                 # UTA(v3) API 로 고정
         }
         self._exchange = ccxt.bitget({
             "apiKey": api_key,
@@ -40,7 +49,7 @@ class BitgetRest:
         apply_demo_mode(self._exchange, demo)
         self._demo = demo
         self._markets_loaded = False
-        self.is_uta: bool = False
+        self._ws_trade: Optional[BitgetWsTrade] = None
         # Bitget/ccxt: isolated | crossed (설정값 isolated/cross 정규화)
         mm = (margin_mode or "isolated").lower()
         self.margin_mode: str = "isolated" if mm in ("isolated", "isolate") else "crossed"
@@ -48,6 +57,10 @@ class BitgetRest:
     @property
     def demo(self) -> bool:
         return self._demo
+
+    def attach_ws_trade(self, trader: Optional[BitgetWsTrade]) -> None:
+        """주문 전용 WS 연결을 붙인다. 준비돼 있을 때만 쓰이고, 아니면 REST 로 보낸다."""
+        self._ws_trade = trader
 
     async def load_markets(self) -> Dict[str, Any]:
         """심볼 검증·주문을 위해 마켓 목록 로드"""
@@ -57,25 +70,28 @@ class BitgetRest:
 
     # ── 계정 유형 / 인증 / 권한 ───────────────────────────────────────────────
 
-    async def detect_account_type(self) -> bool:
-        """UTA 계정이면 True. 결과를 ccxt options['uta'] 에 고정한다."""
+    async def ensure_uta(self) -> None:
+        """UTA 계정인지 확인한다. 환경 불일치(30017)는 그대로 올리고, 그 외 실패는 UTA 아님으로 본다."""
+        from utils.bitget_env_check import is_env_mismatch_error
         try:
             await self._exchange.privateUtaGetV3AccountSettings()
-            uta = True
-        except Exception:
-            uta = False
-        self.is_uta = uta
-        self._exchange.options["uta"] = uta
-        return uta
+        except Exception as exc:
+            if is_env_mismatch_error(exc):
+                raise
+            raise ValueError(
+                "UTA(통합 계정)가 필요합니다. 이 프로그램은 클래식 계정을 지원하지 않습니다. "
+                "Bitget 에서 UTA 로 업그레이드했는지, API 키가 해당 계정의 키인지 확인하세요. "
+                f"(조회 오류: {exc})"
+            ) from exc
 
     async def verify_credentials(self) -> None:
         """
-        잔고 조회로 API 키 ↔ 환경 일치 확인.
+        UTA 계정 확인 + 잔고 조회로 API 키 ↔ 환경 일치 확인.
         불일치 시 ValueError (30017 안내).
         """
         from utils.bitget_env_check import is_env_mismatch_error, mismatch_help
         try:
-            await self.detect_account_type()
+            await self.ensure_uta()
             await self.fetch_balance()
         except Exception as exc:
             if is_env_mismatch_error(exc):
@@ -213,13 +229,118 @@ class BitgetRest:
         reduce_only: bool = False,
         client_oid: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """실제 주문 전송. 반환은 정규화된 접수 결과(체결 정보는 fetch_order 로 확인)."""
+        """실제 주문 전송. 반환은 정규화된 접수 결과(체결 정보는 fetch_order 로 확인).
+
+        주문 전용 WS(`attach_ws_trade`)가 준비돼 있으면 WS 로 보내고, 그렇지 않으면 REST 로 보낸다. WS 결과가 불확실하면 같은 주문을 무작정 다시 보내지 않고
+        clientOid 로 거래소에 조회해 확정한다 (이중 체결 방지).
+        """
+        client_oid = client_oid or f"{BOT_CLIENT_PREFIX}{uuid.uuid4().hex[:12]}"
+        ws = self._ws_trade
+        if ws is not None and ws.ready:
+            try:
+                return await self._place_order_ws(
+                    ws, symbol, side, order_type, qty, price, tif,
+                    hold_side, trade_side, client_oid,
+                )
+            except WsTradeUnavailable as exc:
+                self._warn(f"WS 주문을 쓸 수 없어 REST 로 전송합니다: {exc}")
+            except WsOrderRejected as exc:
+                raise ccxt.ExchangeError(f"bitget {exc.code} {exc.msg}") from exc
+            except WsTradeUncertain as exc:
+                found = await self._recover_order(symbol, client_oid, hold_side, trade_side)
+                if found is not None:
+                    self._warn(f"WS 주문 결과가 불확실했지만 거래소에서 주문을 확인했습니다: {exc}")
+                    return found
+                if trade_side != "close":
+                    # 진입은 이중 체결(마틴게일 2배 노출)이 더 위험하다 — 다시 보내지 않고 호출 측이 포지션을 재확인한다
+                    raise OrderOutcomeUnknown(
+                        f"WS 주문 결과를 확인하지 못했습니다({exc}). 이중 진입을 막으려고 재전송하지 않았습니다 "
+                        f"(clientOid={client_oid})"
+                    ) from exc
+                # 청산은 포지션 보호가 우선 — 같은 clientOid 로 REST 재전송
+                self._warn(f"WS 청산 주문 결과 불명({exc}) — 같은 clientOid 로 REST 재전송합니다")
+        return await self._place_order_rest(
+            symbol, side, order_type, qty, price, tif,
+            hold_side, trade_side, reduce_only, client_oid,
+        )
+
+    @staticmethod
+    def _ws_category(market: Dict[str, Any]) -> str:
+        if market.get("inverse"):
+            return "coin-futures"
+        return "usdc-futures" if str(market.get("quote") or "").upper() == "USDC" else "usdt-futures"
+
+    async def _place_order_ws(
+        self, ws: BitgetWsTrade, symbol: str, side: str, order_type: str, qty: float,
+        price: Optional[float], tif: str, hold_side: str, trade_side: str, client_oid: str,
+    ) -> Dict[str, Any]:
+        """주문 전용 WS 로 전송. 요청을 만들지 못하면 WsTradeUnavailable(→ REST 가 같은 오류를 보고한다)."""
+        try:
+            market = self._exchange.market(symbol)
+            qty_s = self._exchange.amount_to_precision(symbol, qty)
+            args: Dict[str, str] = {
+                "symbol": market["id"],
+                "orderType": order_type,
+                "qty": str(qty_s),
+                "side": side,
+                "posSide": hold_side,          # 헤지 모드: 방향을 명시 (청산 = 반대 side + 같은 posSide)
+                "clientOid": client_oid,
+            }
+            price_s: Optional[str] = None
+            if order_type == "limit":
+                price_s = str(self._exchange.price_to_precision(symbol, price))
+                args["price"] = price_s
+                if tif == "post_only":
+                    args["timeInForce"] = "post_only"
+                elif tif == "ioc":
+                    args["timeInForce"] = "ioc"
+            category = self._ws_category(market)
+        except Exception as exc:
+            raise WsTradeUnavailable(f"요청 구성 실패: {exc}") from exc
+
+        ack = await ws.place_order(category, args)
+        from logger import async_logger
+        async_logger.info(
+            f"[{symbol}] WS 주문 ACK {ack['rtt_ms']:.0f}ms {hold_side} {trade_side} "
+            f"{order_type} qty={qty_s} id={ack['order_id']}", "BitgetRest",
+        )
+        accepted = {
+            "id": ack["order_id"],
+            "clientOrderId": client_oid,
+            "symbol": symbol,
+            "type": order_type,
+            "side": side,
+            "amount": float(qty_s),
+            "price": float(price_s) if price_s is not None else None,
+            "status": "open",
+            "filled": 0,
+            "timestamp": ack["ctime"],
+            "postOnly": tif == "post_only",
+            "timeInForce": "po" if tif == "post_only" else (tif or "gtc"),
+        }
+        return normalize_order(accepted, hold_side=hold_side, trade_side=trade_side)
+
+    async def _recover_order(self, symbol: str, client_oid: str,
+                             hold_side: str, trade_side: str) -> Optional[Dict[str, Any]]:
+        """clientOid 로 주문이 거래소에 있는지 확인한다. 없으면 None."""
+        for i in range(_RECOVER_TRIES):
+            try:
+                o = await self._exchange.fetch_order(client_oid, symbol, {"clientOrderId": client_oid})
+                if o and o.get("id"):
+                    return normalize_order(o, hold_side=hold_side, trade_side=trade_side)
+            except Exception:
+                pass                            # 아직 반영 전이거나 없는 주문
+            if i < _RECOVER_TRIES - 1:
+                await asyncio.sleep(_RECOVER_DELAY)
+        return None
+
+    async def _place_order_rest(
+        self, symbol: str, side: str, order_type: str, qty: float, price: Optional[float],
+        tif: str, hold_side: str, trade_side: str, reduce_only: bool, client_oid: Optional[str],
+    ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"hedged": True}   # 헤지 모드
         if trade_side == "close" or reduce_only:
             params["reduceOnly"] = True
-        if not self.is_uta:
-            # 클래식: 격리/교차. ccxt 는 'isolated' 외에는 'cross' 만 교차로 인식한다 ('crossed' 는 격리가 됨)
-            params["marginMode"] = "isolated" if self.margin_mode == "isolated" else "cross"
         if tif == "post_only":
             params["postOnly"] = True
         elif tif == "ioc":
@@ -243,15 +364,6 @@ class BitgetRest:
             return True
         except Exception:
             return False
-
-    async def cancel_all_orders(self, symbol: str) -> int:
-        """미체결 주문 전부 취소. 취소된 건수 반환"""
-        open_orders = await self._exchange.fetch_open_orders(symbol)
-        count = 0
-        for o in open_orders:
-            if await self.cancel_order(o["id"], symbol):
-                count += 1
-        return count
 
     async def cancel_bot_orders(self, symbol: str) -> int:
         """이 봇이 낸(clientOid 접두사 tb_) 미체결 주문만 취소 — 수동 주문은 건드리지 않는다."""
@@ -285,18 +397,11 @@ class BitgetRest:
 
     async def set_margin_mode(self, symbol: str,
                               margin_mode: Optional[str] = None) -> bool:
-        """격리/교차 마진 설정. 기본 isolated. UTA 는 계정 단위라 건너뛴다."""
+        """격리/교차 마진 모드를 기억한다. UTA 는 별도의 마진 모드 변경 API 가 없어
+        실제 적용은 `set_leverage` 의 marginMode 로 한다."""
         mm = margin_mode or self.margin_mode
-        mm = "isolated" if mm in ("isolated", "isolate") else "crossed"
-        self.margin_mode = mm
-        if self.is_uta:
-            return True
-        try:
-            await self._exchange.set_margin_mode(mm, symbol)
-            return True
-        except Exception as exc:
-            self._warn(f"마진 모드 설정 건너뜀({mm}): {exc}")
-            return False  # 이미 동일 모드이거나 포지션 중이면 거래소가 거부
+        self.margin_mode = "isolated" if mm in ("isolated", "isolate") else "crossed"
+        return True
 
     async def set_leverage(self, symbol: str, leverage: int,
                            margin_mode: Optional[str] = None) -> bool:
@@ -304,18 +409,15 @@ class BitgetRest:
         mm = "crossed" if mm in ("cross", "crossed") else "isolated"
         self.margin_mode = mm
         ok = True
-        # UTA 는 별도의 '마진 모드 변경' API 가 없고, set-leverage 의 marginMode 로 심볼별 격리/교차가 정해진다.
+        # UTA: set-leverage 의 marginMode 로 심볼별 격리/교차가 정해진다.
         # marginMode 를 생략하면 교차(cross)가 기본이므로 반드시 명시해야 한다.
         # 격리 + 헤지 모드에서는 방향(posSide)별로 따로 설정한다.
-        sides = ("long", "short") if (not self.is_uta or mm == "isolated") else ("long",)
+        sides = ("long", "short") if mm == "isolated" else ("long",)
         for hold_side in sides:
             try:
-                if self.is_uta:
-                    params = {"marginMode": mm}
-                    if mm == "isolated":
-                        params["posSide"] = hold_side
-                else:
-                    params = {"marginMode": mm, "holdSide": hold_side}
+                params = {"marginMode": mm}
+                if mm == "isolated":
+                    params["posSide"] = hold_side
                 await self._exchange.set_leverage(leverage, symbol, params)
             except Exception as exc:
                 ok = False
@@ -323,9 +425,7 @@ class BitgetRest:
         return ok
 
     async def fetch_margin_mode(self, symbol: str) -> Optional[str]:
-        """거래소에 실제로 설정된 심볼의 마진 모드('isolated'|'crossed'). UTA 만 조회, 못 구하면 None."""
-        if not self.is_uta:
-            return None
+        """거래소에 실제로 설정된 심볼의 마진 모드('isolated'|'crossed'). 못 구하면 None."""
         try:
             res = await self._exchange.privateUtaGetV3AccountSettings()
             market_id = (self.markets.get(symbol) or {}).get("id") or ""
