@@ -14,83 +14,102 @@ st.title(f"📊 실시간 대시보드 · {inst.badge(PROFILE)}")
 
 from ui.state import get_state, update_state
 
-# ── 제어 버튼 ─────────────────────────────────────────────────────────────────
-col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns([1, 1, 1, 1, 1])
-with col_b1:
-    if st.button("⏸ 정지", use_container_width=True):
-        update_state(cmd_pause=True)
-        st.toast("정지 명령 전송")
-with col_b2:
-    if st.button("▶ 재개", use_container_width=True):
-        update_state(cmd_resume=True)
-        st.toast("재개 명령 전송")
-with col_b3:
-    if st.button("🟢 롱 강제청산", use_container_width=True):
-        st.session_state["confirm_close_long"] = True
-        st.session_state.pop("confirm_close", None)
-        st.session_state.pop("confirm_close_short", None)
-with col_b4:
-    if st.button("🔴 숏 강제청산", use_container_width=True):
-        st.session_state["confirm_close_short"] = True
-        st.session_state.pop("confirm_close", None)
-        st.session_state.pop("confirm_close_long", None)
-with col_b5:
-    if st.button("🚨 전체 청산", use_container_width=True, type="primary"):
-        st.session_state["confirm_close"] = True
-        st.session_state.pop("confirm_close_long", None)
-        st.session_state.pop("confirm_close_short", None)
-
-if st.session_state.get("confirm_close_long"):
-    st.warning("⚠️ 롱 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
-    c1, c2 = st.columns(2)
-    if c1.button("확인 (롱 청산)", type="primary"):
-        update_state(cmd_close_long=True)
-        st.session_state["confirm_close_long"] = False
-        st.toast("롱 강제청산 명령 전송")
-    if c2.button("취소", key="cancel_close_long"):
-        st.session_state["confirm_close_long"] = False
-
-if st.session_state.get("confirm_close_short"):
-    st.warning("⚠️ 숏 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
-    c1, c2 = st.columns(2)
-    if c1.button("확인 (숏 청산)", type="primary"):
-        update_state(cmd_close_short=True)
-        st.session_state["confirm_close_short"] = False
-        st.toast("숏 강제청산 명령 전송")
-    if c2.button("취소", key="cancel_close_short"):
-        st.session_state["confirm_close_short"] = False
-
-if st.session_state.get("confirm_close"):
-    st.warning("⚠️ 전체 포지션을 청산합니다. 정말 실행하시겠습니까?")
-    c1, c2 = st.columns(2)
-    if c1.button("확인 (청산)", type="primary"):
-        update_state(cmd_close_all=True, cmd_close_all_confirmed=True)
-        st.session_state["confirm_close"] = False
-        st.toast("전체 청산 명령 전송")
-    if c2.button("취소", key="cancel_close_all"):
-        st.session_state["confirm_close"] = False
-
-_ctrl = get_state()
-_no_reentry = st.checkbox(
-    "모두 청산되면 자동 재진입하지 않음",
-    value=not bool(getattr(_ctrl, "auto_reentry", True)),
-    key="dash_no_auto_reentry",
-    help="켜면 익절·손절·따라가는 스탑으로 전량 청산된 뒤 자동으로 다시 들어가지 않고, "
-         "대시보드에서 방향을 다시 고를 때까지 대기합니다. "
-         "(전체 청산 버튼은 원래부터 재진입하지 않습니다.)",
-)
-if _no_reentry != (not bool(getattr(_ctrl, "auto_reentry", True))):
-    update_state(cmd_auto_reentry="off" if _no_reentry else "on")
-    st.toast("청산 후 자동 재진입을 껐습니다." if _no_reentry else "청산 후 자동 재진입을 켰습니다.")
-
-st.divider()
-
 # ── 자동 갱신 (fragment) — while True/st.rerun 루프는 Connection error 유발 ──
 @st.fragment(run_every=2)
 def render_live():
     s = get_state()
 
-    awaiting = bool(getattr(s, "awaiting_entry", False))
+    has_long = float(s.long_qty or 0.0) > 0
+    has_short = float(s.short_qty or 0.0) > 0
+    in_position = has_long or has_short
+    running = bool(s.is_running)
+    # 포지션이 없으면 사이클 제어(정지·청산)를 막는다. 있으면 시작을 막는다.
+    cycle_off = not running or not in_position
+    idle_help = "포지션이 없을 때는 사용할 수 없습니다."
+
+    col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns([1, 1, 1, 1, 1])
+    with col_b1:
+        if st.button("⏸ 정지", use_container_width=True, disabled=cycle_off,
+                     help=idle_help if cycle_off else None):
+            update_state(cmd_pause=True)
+            st.toast("정지 명령 전송")
+    with col_b2:
+        if st.button("▶ 재개", use_container_width=True, disabled=cycle_off,
+                     help=idle_help if cycle_off else None):
+            update_state(cmd_resume=True)
+            st.toast("재개 명령 전송")
+    with col_b3:
+        long_off = not running or not has_long
+        if st.button("🟢 롱 강제청산", use_container_width=True, disabled=long_off,
+                     help=idle_help if long_off else None):
+            st.session_state["confirm_close_long"] = True
+            st.session_state.pop("confirm_close", None)
+            st.session_state.pop("confirm_close_short", None)
+    with col_b4:
+        short_off = not running or not has_short
+        if st.button("🔴 숏 강제청산", use_container_width=True, disabled=short_off,
+                     help=idle_help if short_off else None):
+            st.session_state["confirm_close_short"] = True
+            st.session_state.pop("confirm_close", None)
+            st.session_state.pop("confirm_close_long", None)
+    with col_b5:
+        if st.button("🚨 전체 청산", use_container_width=True, type="primary",
+                     disabled=cycle_off, help=idle_help if cycle_off else None):
+            st.session_state["confirm_close"] = True
+            st.session_state.pop("confirm_close_long", None)
+            st.session_state.pop("confirm_close_short", None)
+
+    if not has_long:
+        st.session_state["confirm_close_long"] = False
+    if not has_short:
+        st.session_state["confirm_close_short"] = False
+    if not in_position:
+        st.session_state["confirm_close"] = False
+
+    if has_long and st.session_state.get("confirm_close_long"):
+        st.warning("⚠️ 롱 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
+        c1, c2 = st.columns(2)
+        if c1.button("확인 (롱 청산)", type="primary"):
+            update_state(cmd_close_long=True)
+            st.session_state["confirm_close_long"] = False
+            st.toast("롱 강제청산 명령 전송")
+        if c2.button("취소", key="cancel_close_long"):
+            st.session_state["confirm_close_long"] = False
+
+    if has_short and st.session_state.get("confirm_close_short"):
+        st.warning("⚠️ 숏 포지션만 시장가로 강제 청산합니다. 정말 실행하시겠습니까?")
+        c1, c2 = st.columns(2)
+        if c1.button("확인 (숏 청산)", type="primary"):
+            update_state(cmd_close_short=True)
+            st.session_state["confirm_close_short"] = False
+            st.toast("숏 강제청산 명령 전송")
+        if c2.button("취소", key="cancel_close_short"):
+            st.session_state["confirm_close_short"] = False
+
+    if in_position and st.session_state.get("confirm_close"):
+        st.warning("⚠️ 전체 포지션을 청산합니다. 정말 실행하시겠습니까?")
+        c1, c2 = st.columns(2)
+        if c1.button("확인 (청산)", type="primary"):
+            update_state(cmd_close_all=True, cmd_close_all_confirmed=True)
+            st.session_state["confirm_close"] = False
+            st.toast("전체 청산 명령 전송")
+        if c2.button("취소", key="cancel_close_all"):
+            st.session_state["confirm_close"] = False
+
+    _no_reentry = st.checkbox(
+        "모두 청산되면 자동 재진입하지 않음",
+        value=not bool(getattr(s, "auto_reentry", True)),
+        key="dash_no_auto_reentry",
+        help="켜면 익절·손절·따라가는 스탑으로 전량 청산된 뒤 자동으로 다시 들어가지 않고, "
+             "대시보드에서 방향을 다시 고를 때까지 대기합니다. "
+             "(전체 청산 버튼은 원래부터 재진입하지 않습니다.)",
+    )
+    if _no_reentry != (not bool(getattr(s, "auto_reentry", True))):
+        update_state(cmd_auto_reentry="off" if _no_reentry else "on")
+        st.toast("청산 후 자동 재진입을 껐습니다." if _no_reentry else "청산 후 자동 재진입을 켰습니다.")
+
+    st.divider()
+
     chosen = getattr(s, "initial_direction", "") or ""
 
     # ── 계좌 잔고 (엔진이 5초마다 거래소에서 조회) ──
@@ -123,7 +142,8 @@ def render_live():
 
     if not s.is_running:
         st.info("런처에서 이 인스턴스를 실행한 뒤, 여기서 첫 진입 방향을 고르고 시작하세요.")
-    elif awaiting:
+        st.button("▶ 시작", type="primary", disabled=True, help="엔진이 실행 중일 때만 시작할 수 있습니다.")
+    elif not in_position:
         st.subheader("첫 진입")
         if getattr(s, "auto_reentry", True):
             st.caption("선택한 방향 한쪽만 먼저 진입합니다. 바스켓 청산 뒤에는 방향판단 TF 추세로 자동 재진입합니다. "
@@ -218,9 +238,14 @@ def render_live():
                 update_state(cmd_start_long=True, cmd_first_entry_usdt=amount,
                              cmd_margin_mode=margin_choice)
             st.toast("첫 진입을 시작했습니다.")
-    elif chosen in ("long", "short"):
-        label = "롱" if chosen == "long" else "숏"
-        st.caption(f"이번 사이클 첫 진입 방향: {label}")
+    else:
+        if chosen in ("long", "short"):
+            label = "롱" if chosen == "long" else "숏"
+            st.caption(f"이번 사이클 첫 진입 방향: {label}")
+        st.button(
+            "▶ 시작", type="primary", disabled=True,
+            help="이미 포지션이 있어 시작할 수 없습니다. 청산 뒤에 다시 시작할 수 있습니다.",
+        )
 
     # 상단 메트릭
     m1, m2, m3, m4, m5 = st.columns(5)

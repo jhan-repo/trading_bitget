@@ -139,6 +139,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._sync_busy: bool = False
         self._basket_open: bool = False
         self._cycling: bool = False          # 바스켓 청산/재시작 진행 중 (재진입 방지)
+        self._entry_inflight: bool = False   # 첫 진입 주문 진행 중 (수량 반영 전 재시작 방지)
         self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
         self._last_fill_ts: float = 0.0
         self._bg_tasks: set = set()
@@ -406,7 +407,10 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._force_close_side("short")
             return
 
-        if self._awaiting_entry and not self._cycling:
+        # 거래소 수량이 없으면 첫 진입으로 본다 (플래그가 어긋나도 시작 버튼을 받는다)
+        exchange_flat = bool(self._tracker and self._tracker.is_flat)
+        if ((self._awaiting_entry or exchange_flat) and not self._cycling
+                and not self._entry_inflight):
             if st.cmd_start_long:
                 direction = "long"
             elif st.cmd_start_short:
@@ -457,6 +461,7 @@ class GridMartingaleStrategy(BaseStrategy):
         return True
 
     async def _begin_entry(self, direction: str) -> None:
+        self._entry_inflight = True
         self.initial_direction = direction
         self._awaiting_entry = False
         shared.update_state(
@@ -465,10 +470,13 @@ class GridMartingaleStrategy(BaseStrategy):
             awaiting_entry=False,
             initial_direction=direction,
         )
-        await self._ensure_basket()
-        if not await self._initial_entry():
-            self._awaiting_entry = True
-            shared.update_state(awaiting_entry=True, initial_direction="")
+        try:
+            await self._ensure_basket()
+            if not await self._initial_entry():
+                self._awaiting_entry = True
+                shared.update_state(awaiting_entry=True, initial_direction="")
+        finally:
+            self._entry_inflight = False
 
     async def _ensure_basket(self) -> None:
         """청산으로 닫힌 바스켓이면 새로 연다."""
@@ -1334,6 +1342,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._pending = {"long": "", "short": ""}
         await self._ensure_basket()
 
+        self._entry_inflight = True
         self._awaiting_entry = False
         self.initial_direction = self._auto_entry_direction()
         shared.update_state(
@@ -1342,7 +1351,10 @@ class GridMartingaleStrategy(BaseStrategy):
             cmd_start_long=False,
             cmd_start_short=False,
         )
-        if not await self._initial_entry():
-            # 자동 재진입 실패 → 대시보드에서 방향을 다시 고를 수 있게 대기 상태로
-            self._awaiting_entry = True
-            shared.update_state(awaiting_entry=True, initial_direction="")
+        try:
+            if not await self._initial_entry():
+                # 자동 재진입 실패 → 대시보드에서 방향을 다시 고를 수 있게 대기 상태로
+                self._awaiting_entry = True
+                shared.update_state(awaiting_entry=True, initial_direction="")
+        finally:
+            self._entry_inflight = False
