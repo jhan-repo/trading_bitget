@@ -112,25 +112,10 @@ class PositionTracker:
                     self.short_avg_price = 0.0
                     self.short_entries = 0
 
-    def calculate_pnl(self, current_price: float) -> Dict[str, float]:
-        """현재가 기준 P&L 계산"""
-        if current_price <= 0:
-            return self._zero_pnl()
-
-        # 미실현 P&L
-        long_pnl = (current_price - self.long_avg_price) * self.long_qty \
-            if self.long_qty > 0 and self.long_avg_price > 0 else 0.0
-        short_pnl = (self.short_avg_price - current_price) * self.short_qty \
-            if self.short_qty > 0 and self.short_avg_price > 0 else 0.0
-
-        basket_pnl = long_pnl + short_pnl
-        total_margin = self.long_margin + self.short_margin
-
-        # 격리 마진 손실률 (투자금 기준)
-        ref = total_margin if total_margin > 0 else self.investment_usdt
-        margin_loss_pct = max(0.0, -basket_pnl / ref) if ref > 0 else 0.0
-
-        # SharedState 갱신
+    def publish_state(self, long_pnl: float = 0.0, short_pnl: float = 0.0,
+                      basket_pnl: float = 0.0, margin_loss_pct: float = 0.0,
+                      basket_pnl_pct: float = 0.0) -> None:
+        """트래커 포지션을 SharedState 에 반영한다 (가격 없이도 qty·평균가 동기화)."""
         shared.update_state(
             long_qty=self.long_qty,
             long_avg_price=self.long_avg_price,
@@ -145,9 +130,40 @@ class PositionTracker:
             short_margin=self.short_margin,
             short_entries=self.short_entries,
             basket_pnl=basket_pnl,
-            basket_pnl_pct=basket_pnl / ref if ref > 0 else 0.0,
+            basket_pnl_pct=basket_pnl_pct,
             margin_loss_pct=margin_loss_pct,
             basket_id=self.basket_id,
+        )
+
+    def calculate_pnl(self, current_price: float) -> Dict[str, float]:
+        """현재가 기준 P&L 계산 + SharedState 갱신.
+
+        current_price 가 없어도 포지션 qty/평균가는 거래소 동기화 결과를 그대로 올린다.
+        """
+        if current_price <= 0:
+            self.publish_state()
+            return self._zero_pnl()
+
+        # 미실현 P&L
+        long_pnl = (current_price - self.long_avg_price) * self.long_qty \
+            if self.long_qty > 0 and self.long_avg_price > 0 else 0.0
+        short_pnl = (self.short_avg_price - current_price) * self.short_qty \
+            if self.short_qty > 0 and self.short_avg_price > 0 else 0.0
+
+        basket_pnl = long_pnl + short_pnl
+        total_margin = self.long_margin + self.short_margin
+
+        # 격리 마진 손실률 (투자금 기준)
+        ref = total_margin if total_margin > 0 else self.investment_usdt
+        margin_loss_pct = max(0.0, -basket_pnl / ref) if ref > 0 else 0.0
+        basket_pnl_pct = basket_pnl / ref if ref > 0 else 0.0
+
+        self.publish_state(
+            long_pnl=long_pnl,
+            short_pnl=short_pnl,
+            basket_pnl=basket_pnl,
+            margin_loss_pct=margin_loss_pct,
+            basket_pnl_pct=basket_pnl_pct,
         )
 
         return {

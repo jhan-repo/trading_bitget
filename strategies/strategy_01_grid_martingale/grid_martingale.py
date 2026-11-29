@@ -207,10 +207,10 @@ class GridMartingaleStrategy(BaseStrategy):
 
         self.is_active = True
 
-        # 이전 실행에서 남은 이 봇의 미체결 주문 정리 + 거래소에 이미 있는 포지션 인수
+        # 이전 실행에서 남은 이 봇의 미체결 주문 정리 + Bitget 포지션 기준으로 장부 맞춤
         await self._cleanup_stale_orders()
-        adopted = await self._adopt_existing_positions()
-        self._awaiting_entry = not adopted
+        await self._reconcile_exchange_positions(force=True, reason="start")
+        adopted = bool(self._tracker and not self._tracker.is_flat)
 
         shared.update_state(
             is_running=True, paper_mode=False,
@@ -227,8 +227,8 @@ class GridMartingaleStrategy(BaseStrategy):
         async_logger.info(
             f"[{self.symbol}] 전략 준비 (실주문) leverage={self.leverage}x "
             f"{first} x{self.lot_multiplier} interval={self.base_interval*100:.1f}% "
-            + ("— 기존 포지션을 인수했습니다" if adopted
-               else "— 대시보드에서 첫 진입 방향을 고르면 진입합니다"),
+            + ("— Bitget 기존 포지션을 인수했습니다" if adopted
+               else "— Bitget 포지션 없음, 대시보드에서 첫 진입 방향을 고르면 진입합니다"),
             "Strategy01"
         )
         await self._supervisor()
@@ -257,25 +257,102 @@ class GridMartingaleStrategy(BaseStrategy):
         except Exception as exc:
             async_logger.warning(f"미체결 주문 정리 실패: {exc}", "Strategy01")
 
-    async def _adopt_existing_positions(self) -> bool:
-        """거래소에 이미 열려 있는 포지션이 있으면 그대로 이어받는다."""
+    async def _reconcile_exchange_positions(
+        self, *, force: bool = False, reason: str = "",
+    ) -> bool:
+        """Bitget 포지션을 기준으로 로컬 장부·SharedState·대기/진입 상태를 맞춘다.
+
+        Returns:
+            거래소 조회·반영에 성공하면 True (포지션 유무와 무관).
+        """
+        if not self._tracker or not self._rest:
+            return False
+        if not force and time.time() - self._last_fill_ts < _SYNC_QUIET_SEC:
+            return True
         try:
             positions = await self._rest.fetch_positions(self.symbol)
         except Exception as exc:
-            async_logger.error(f"시작 시 포지션 조회 실패: {exc}", "Strategy01")
-            shared.set_error(f"포지션 조회 실패: {exc}")
+            async_logger.warning(f"포지션 동기화 실패 ({reason or 'sync'}): {exc}", "Strategy01")
+            if reason == "start":
+                shared.set_error(f"포지션 조회 실패: {exc}")
             return False
-        if not positions or not self._tracker:
-            return False
+
+        had_long = self._tracker.long_qty > 0
+        had_short = self._tracker.short_qty > 0
+        was_awaiting = self._awaiting_entry
         self._tracker.update_from_exchange(positions)
-        sides = [p["side"] for p in positions]
-        self.initial_direction = "long" if "long" in sides else "short"
-        for p in positions:
-            async_logger.info(
-                f"[{self.symbol}] 기존 포지션 인수 {p['side']} qty={p['qty']} "
-                f"avg={p['avg_price']} liq={p['liq_price']}", "Strategy01",
+        if had_long and self._tracker.long_qty <= 0:
+            self._reset_side_book("long")
+        if had_short and self._tracker.short_qty <= 0:
+            self._reset_side_book("short")
+
+        price = self._last_ticker_price
+        if price > 0:
+            self._tracker.calculate_pnl(price)
+        else:
+            self._tracker.publish_state()
+
+        has_pos = not self._tracker.is_flat
+        became_flat = (had_long or had_short) and not has_pos
+
+        # 시작 시·대기 중 Bitget 에 포지션이 있으면 인수
+        if has_pos and (was_awaiting or reason == "start") and not self._cycling:
+            await self._adopt_tracker_positions(positions, reason=reason or "reconcile")
+        elif not has_pos and (was_awaiting or reason == "start") and not self._cycling:
+            # 거래소에 없으면 대시보드도 비어 있는 대기 상태로 맞춘다
+            self._awaiting_entry = True
+            self.initial_direction = ""
+            shared.update_state(
+                awaiting_entry=True, initial_direction="",
+                long_grid_price=0.0, short_grid_price=0.0,
             )
+            if reason == "start":
+                async_logger.info(
+                    f"[{self.symbol}] Bitget 포지션 없음 — 첫 진입 대기", "Strategy01",
+                )
+
+        # 운영 중 Bitget 에서 외부 청산되면 사이클을 끝내고 대기로 전환
+        if (became_flat and not self._awaiting_entry and not self._cycling
+                and reason != "start"):
+            async_logger.warning(
+                f"[{self.symbol}] Bitget 포지션이 사라짐 ({reason or 'sync'}) "
+                f"— 외부 청산으로 간주, 대시보드 대기로 전환",
+                "Strategy01",
+            )
+            await self._execute_basket_close("manual", restart=False)
+
         return True
+
+    async def _adopt_tracker_positions(
+        self, positions: list, *, reason: str = "",
+    ) -> None:
+        """거래소 조회 결과를 이미 트래커에 반영한 뒤, 전략을 진입 중 상태로 연결한다."""
+        if not self._tracker or self._tracker.is_flat:
+            return
+        sides = [p["side"] for p in positions if p.get("side") in ("long", "short")]
+        self.initial_direction = "long" if "long" in sides else "short"
+        primary_qty = (
+            self._tracker.long_qty if self.initial_direction == "long"
+            else self._tracker.short_qty
+        )
+        if primary_qty > 0:
+            self._lot_base = primary_qty
+            if float(self.initial_lot or 0) <= 0:
+                self.initial_lot = primary_qty
+        self._awaiting_entry = False
+        await self._ensure_basket()
+        shared.update_state(
+            awaiting_entry=False,
+            initial_direction=self.initial_direction,
+        )
+        for p in positions:
+            if p.get("side") not in ("long", "short"):
+                continue
+            async_logger.info(
+                f"[{self.symbol}] Bitget 포지션 연결({reason}) {p['side']} "
+                f"qty={p['qty']} avg={p['avg_price']} liq={p['liq_price']}",
+                "Strategy01",
+            )
 
     # ── 메인 루프: UI 명령 처리 + 최초 진입 대기 ─────────────────────────────────
 
@@ -283,6 +360,12 @@ class GridMartingaleStrategy(BaseStrategy):
         while self.is_active:
             try:
                 await self._handle_commands()
+                # 대기 중에도 Bitget 포지션을 주기적으로 맞춘다 (외부 청산·수동 진입 반영)
+                now = time.time()
+                if now >= self._next_sync_at and not self._sync_busy:
+                    self._next_sync_at = now + _SYNC_INTERVAL_SEC
+                    self._sync_busy = True
+                    self._spawn(self._periodic_sync())
             except Exception as exc:
                 async_logger.error(f"명령 처리 오류: {exc}", "Strategy01")
                 shared.set_error(f"명령 처리 오류: {exc}")
@@ -637,6 +720,11 @@ class GridMartingaleStrategy(BaseStrategy):
             self._book_close(hold_side, qty, price, fee, is_maker)
 
         self._tracker.on_order_filled(order)
+        # 체결 직후 대시보드에 반영 (다음 ticker / Bitget sync 를 기다리지 않음)
+        if self._last_ticker_price > 0:
+            self._tracker.calculate_pnl(self._last_ticker_price)
+        else:
+            self._tracker.publish_state()
 
         if trade_side == "open" and fee > 0:
             if hold_side == "long":
@@ -682,38 +770,29 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._sync_positions()
 
     async def _sync_positions(self, force: bool = False) -> bool:
-        """거래소 포지션(평균가·증거금·청산가)으로 트래커를 맞춘다."""
-        if not self._tracker or not self._rest:
-            return False
-        if not force and time.time() - self._last_fill_ts < _SYNC_QUIET_SEC:
-            return False
-        try:
-            positions = await self._rest.fetch_positions(self.symbol)
-        except Exception as exc:
-            async_logger.warning(f"포지션 동기화 실패: {exc}", "Strategy01")
-            return False
-        had_long = self._tracker.long_qty > 0
-        had_short = self._tracker.short_qty > 0
-        self._tracker.update_from_exchange(positions)
-        if had_long and self._tracker.long_qty <= 0:
-            self._reset_side_book("long")
-        if had_short and self._tracker.short_qty <= 0:
-            self._reset_side_book("short")
-        if self._last_ticker_price > 0:
-            self._tracker.calculate_pnl(self._last_ticker_price)
-        return True
+        """거래소 포지션으로 트래커·SharedState 를 맞춘다 (라이프사이클 전환 포함)."""
+        return await self._reconcile_exchange_positions(
+            force=force, reason="sync",
+        )
 
     # ── 이벤트 핸들러 ────────────────────────────────────────────────────────
 
     async def on_ticker(self, price: float, ts: int) -> None:
-        if not self.is_active or not self._tracker or self._awaiting_entry:
+        if not self.is_active or not self._tracker:
             if price > 0:
                 self._last_ticker_price = price
             return
 
-        self._last_ticker_price = price
+        if price > 0:
+            self._last_ticker_price = price
+            # 대기 중에도 Bitget 동기화 결과를 대시보드에 계속 반영
+            self._tracker.calculate_pnl(price)
+
+        if self._awaiting_entry:
+            return
+
         self._accrue_funding(price, ts)
-        pnl_data = self._tracker.calculate_pnl(price)
+        pnl_data = self._tracker.calculate_pnl(price) if price > 0 else {"basket_pnl": 0.0, "margin_loss_pct": 0.0}
         basket_pnl = pnl_data["basket_pnl"]
         margin_loss = pnl_data["margin_loss_pct"]
 
@@ -1052,10 +1131,6 @@ class GridMartingaleStrategy(BaseStrategy):
             return
 
         now = time.time()
-        if now >= self._next_sync_at and not self._sync_busy:
-            self._next_sync_at = now + _SYNC_INTERVAL_SEC
-            self._sync_busy = True
-            self._spawn(self._periodic_sync())
         paused = shared.get_state().is_paused
         for side in ("long", "short"):
             enabled, qty, avg, entries, grid = self._side_book(side)
@@ -1111,10 +1186,10 @@ class GridMartingaleStrategy(BaseStrategy):
             self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
 
     async def _periodic_sync(self) -> None:
-        """거래소 포지션과 로컬 장부를 주기적으로 맞춘다 (진행 중인 추가 진입이 없을 때만)."""
+        """Bitget 포지션과 로컬 장부를 주기적으로 맞춘다 (진행 중인 추가 진입이 없을 때만)."""
         try:
             if not any(self._grid_busy.values()) and not self._cycling:
-                await self._sync_positions()
+                await self._reconcile_exchange_positions(force=False, reason="periodic")
         except Exception as exc:
             async_logger.warning(f"[{self.symbol}] 주기 동기화 오류: {exc}", "Strategy01")
         finally:

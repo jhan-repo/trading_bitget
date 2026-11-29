@@ -1,11 +1,24 @@
 """거래소 포지션 동기화 / 체결 반영."""
 from core.order.position_tracker import PositionTracker
 from strategies.strategy_01_grid_martingale.even_break import trail_armed
+from ui import state as shared
 
 
 def _pos(side: str, qty: float, avg: float):
     return {"side": side, "qty": qty, "avg_price": avg, "liq_price": 1.0,
             "margin": 10.0, "unrealized_pnl": 0.0}
+
+
+def test_publish_state_syncs_qty_without_price() -> None:
+    """가격이 없어도 Bitget 동기화 결과(qty=0)를 대시보드 상태에 올려야 한다."""
+    shared._state = shared.SharedState(
+        long_qty=1.5, long_entries=3, initial_direction="long", awaiting_entry=False,
+    )
+    t = PositionTracker()
+    t.publish_state()
+    st = shared.get_state()
+    assert st.long_qty == 0.0 and st.long_entries == 0
+    assert st.short_qty == 0.0
 
 
 def test_sync_replaces_both_sides_and_zeroes_missing() -> None:

@@ -101,18 +101,21 @@ class OrderManager:
         return await self._rest.cancel_order(order_id, self.symbol)
 
     async def record(self, order: Dict[str, Any]) -> None:
-        """확정된 체결 주문을 DB 에 기록하고 수수료를 집계한다 (주문당 1회 호출)."""
+        """확정된 체결 주문을 DB 에 기록하고 수수료를 집계한다 (주문당 1회 호출).
+
+        수수료 집계는 DB I/O 보다 먼저 해서, await 양보 중에도 메모리 집계가 비지 않게 한다.
+        """
         order = {**order, "basket_id": self.basket_id}
-        try:
-            await db.insert_order(order)
-        except Exception as exc:
-            async_logger.error(f"주문 DB 기록 실패: {exc}", "OrderManager")
         fee = float(order.get("fee") or 0)
         self.total_fee += fee
         if order.get("is_maker"):
             self.maker_fee += fee
         else:
             self.taker_fee += fee
+        try:
+            await db.insert_order(order)
+        except Exception as exc:
+            async_logger.error(f"주문 DB 기록 실패: {exc}", "OrderManager")
 
     # ── Internal ─────────────────────────────────────────────────────────────
 

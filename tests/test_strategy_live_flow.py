@@ -403,6 +403,63 @@ def test_force_close_command_travels_over_ui_bridge(tmp_path, monkeypatch) -> No
     assert json.loads(path.read_text()) == {"cmd_close_short": True}
 
 
+def test_bitget_external_close_resets_dashboard_to_awaiting(env) -> None:
+    """Bitget 에서 직접 청산하면 로컬도 비우고 첫 진입 대기로 돌아간다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t_ext_flat.db"))
+        rest = FakeRest()
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            shared.update_state(cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0 and not strat._awaiting_entry)
+            await _wait_for(lambda: shared.get_state().long_qty > 0)
+            assert strat._tracker.long_qty > 0
+
+            # 거래소에서 수동 청산된 것처럼 포지션을 비운다 (봇 주문 없음)
+            rest.pos["long"] = [0.0, 0.0]
+            await strat._reconcile_exchange_positions(force=True, reason="periodic")
+            await _wait_for(lambda: strat._awaiting_entry)
+            st = shared.get_state()
+            assert st.long_qty == 0.0
+            assert st.awaiting_entry is True
+            assert st.initial_direction == ""
+            assert not any(c["trade"] == "close" for c in rest.calls)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_start_adopts_existing_bitget_position(env) -> None:
+    """시작 시 Bitget 에 포지션이 있으면 인수해 진입 중 상태로 연결한다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t_adopt.db"))
+        rest = FakeRest()
+        rest.pos["long"] = [0.01, 59676.9]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and not strat._awaiting_entry)
+            st = shared.get_state()
+            assert st.long_qty == 0.01
+            assert st.awaiting_entry is False
+            assert st.initial_direction == "long"
+            assert len(rest.calls) == 0  # 새로 주문하지 않고 인수만
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
 def test_first_entry_amount_too_small_is_rejected(env) -> None:
     async def scenario() -> None:
         await db.init(str(env / "t5.db"))
