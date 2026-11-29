@@ -402,7 +402,15 @@ with tab4:
 
     col1, col2 = st.columns(2)
     with col1:
-        initial_lot = st.number_input("최초 진입 랏",
+        first_entry_usdt = st.number_input(
+            "첫 진입 금액 기본값 (cost, USDT 기준 · 0=아래 랏 사용)",
+            value=float(g.get("first_entry_usdt", 0.0) or 0.0),
+            step=10.0, min_value=0.0,
+            help="BTC 수량이 아니라 USDT 금액(cost = 수량 × 가격)입니다. 대시보드 '첫 진입'의 기본 금액이며, "
+                 "0보다 크면 '최초 진입 랏' 대신 cost ÷ 현재가로 수량을 계산하고, "
+                 "추가 진입은 이 수량 × 랏 배수로 커집니다.",
+        )
+        initial_lot = st.number_input("최초 진입 랏 (수량, 코인 단위 — 위 cost 가 0일 때만 사용)",
                                        value=float(g.get("initial_lot", 0.01)),
                                        step=0.001, format="%.4f")
         lot_mult = st.number_input("랏 배수 (마틴게일)",
@@ -475,6 +483,7 @@ with tab4:
     if st.button("그리드 파라미터 저장"):
         cfg["grid"] = {
             "initial_lot": initial_lot, "lot_multiplier": lot_mult,
+            "first_entry_usdt": first_entry_usdt,
             "base_interval": base_int, "basket_tp": basket_tp,
             "basket_sl": basket_sl, "max_entries_per_side": max_entries,
             "expand_interval": expand, "expand_start": expand_start,

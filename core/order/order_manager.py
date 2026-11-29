@@ -20,6 +20,11 @@ _POLL_DELAY = 0.25           # 초
 _FEE_RETRY_TRIES = 3         # 체결됐는데 수수료가 비어 있을 때 재조회 횟수
 
 
+def _is_insufficient_margin(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "25203" in msg or "insufficient margin" in msg.lower()
+
+
 class OrderManager:
     def __init__(self, rest: BitgetRest, symbol: str, basket_id: int = 0):
         self._rest = rest
@@ -120,6 +125,8 @@ class OrderManager:
                 f"[{self.symbol}] 주문 거부/오류 {hold_side} {trade_side} "
                 f"{order_type} qty={qty} price={price}: {exc}", "OrderManager",
             )
+            if trade_side == "open" and _is_insufficient_margin(exc):
+                await self._explain_insufficient_margin(qty)
             raise
 
         order_id = str(accepted.get("order_id") or "")
@@ -135,6 +142,30 @@ class OrderManager:
         order = await self._settle(order_id, wait_terminal=(order_type == "market"))
         order["client_oid"] = order.get("client_oid") or client_oid
         return order
+
+    async def _explain_insufficient_margin(self, qty: float) -> None:
+        """증거금 부족(25203) 시 계좌 잔고를 조회해 원인 파악용 로그를 남긴다."""
+        try:
+            bal = await self._rest.fetch_balance()
+            where = "데모" if getattr(self._rest, "demo", False) else "실운영"
+            others = [c for c in (bal.get("coins") or []) if c.get("coin") != "USDT"]
+            if others:
+                async_logger.error(
+                    f"[{self.symbol}] USDT 외 잔고 보유 코인: "
+                    + ", ".join(f"{c['coin']} {c['total']:.2f}" for c in others),
+                    "OrderManager",
+                )
+            async_logger.error(
+                f"[{self.symbol}] 증거금 부족 — {where} 계좌 USDT 총액={float(bal.get('total') or 0):.2f} "
+                f"가용={float(bal.get('free') or 0):.2f} 사용중={float(bal.get('used') or 0):.2f}. "
+                f"필요 증거금 ≈ 수량({qty}) × 가격 ÷ 레버리지. "
+                "가용이 0 이면 데모 자산 충전(Bitget 데모 모드 → 자산 → 충전) 또는 "
+                "자금 계정을 선물/UTA 계정으로 이체하세요. 가용이 충분하면 레버리지를 올리거나 "
+                "최초 진입 랏을 줄이세요.",
+                "OrderManager",
+            )
+        except Exception as exc:
+            async_logger.warning(f"증거금 부족 원인 조회 실패(잔고 조회 오류): {exc}", "OrderManager")
 
     async def _settle(self, order_id: str, wait_terminal: bool) -> Dict[str, Any]:
         """거래소에서 주문을 조회해 확정 값을 만든다."""

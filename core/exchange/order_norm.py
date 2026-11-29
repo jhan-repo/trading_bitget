@@ -9,8 +9,23 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional, Tuple
 
-TERMINAL_STATUSES = ("closed", "canceled", "rejected", "expired")
+# 봇 내부 주문 상태: new(대기) / partially_filled / filled(전량 체결) / cancelled / rejected / expired
+# (ccxt 는 전량 체결을 'closed' 라고 부르는데, 포지션 청산으로 오해돼 'filled' 로 바꿔 쓴다)
+TERMINAL_STATUSES = ("filled", "cancelled", "rejected", "expired",
+                     "closed", "canceled")      # 뒤 둘은 변환 전 ccxt 값/예전 DB 호환
 BOT_CLIENT_PREFIX = "tb_"
+
+
+def normalize_status(raw: Any, filled: float = 0.0, amount: float = 0.0) -> str:
+    """ccxt 주문 상태 → 봇 상태."""
+    s = str(raw or "").lower()
+    if s == "closed":
+        return "filled"
+    if s in ("canceled", "cancelled"):
+        return "cancelled"
+    if s == "open":
+        return "partially_filled" if filled > 0 and (amount <= 0 or filled < amount) else "new"
+    return s
 
 
 def _num(v: Any) -> float:
@@ -82,7 +97,7 @@ def normalize_order(o: Dict[str, Any], hold_side: str = "", trade_side: str = ""
         "qty": _num(o.get("amount")),
         "avg_price": _num(o.get("average")),
         "cum_exec_qty": _num(o.get("filled")),
-        "status": str(o.get("status") or ""),
+        "status": normalize_status(o.get("status"), _num(o.get("filled")), _num(o.get("amount"))),
         "fee": fee,
         "fee_coin": fee_coin,
         "paper_mode": False,

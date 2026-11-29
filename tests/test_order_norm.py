@@ -70,3 +70,16 @@ def test_bot_order_filter() -> None:
     assert is_bot_order(mine)
     assert not is_bot_order(manual)
     assert is_bot_order(manual, known_ids={"999"})
+
+
+def test_status_is_normalized_to_bot_terms() -> None:
+    """ccxt 'closed'(전량 체결)는 포지션 청산으로 오해되므로 'filled' 로 바꾼다."""
+    from core.exchange.order_norm import is_terminal, normalize_status
+    assert normalize_status("closed", 0.01, 0.01) == "filled"
+    assert normalize_status("open", 0.0, 0.01) == "new"
+    assert normalize_status("open", 0.004, 0.01) == "partially_filled"
+    assert normalize_status("canceled", 0.0, 0.01) == "cancelled"
+    assert normalize_status("rejected") == "rejected"
+    for st in ("filled", "cancelled", "rejected", "expired", "closed", "canceled"):
+        assert is_terminal({"status": st})
+    assert not is_terminal({"status": "new"}) and not is_terminal({"status": "partially_filled"})

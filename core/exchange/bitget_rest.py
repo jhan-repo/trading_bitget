@@ -133,15 +133,46 @@ class BitgetRest:
     def markets(self) -> Dict[str, Any]:
         return getattr(self._exchange, "markets", {}) or {}
 
+    def amount_to_precision(self, symbol: str, qty: float) -> float:
+        """주문 수량을 거래소 수량 단위로 내림(truncate)한다."""
+        return float(self._exchange.amount_to_precision(symbol, qty))
+
+    def qty_step(self, symbol: str) -> float:
+        """수량 최소 단위(예: BTC 0.0001). 알 수 없으면 0."""
+        market = self.markets.get(symbol) or {}
+        step = float((market.get("precision") or {}).get("amount") or 0.0)
+        return step if 0 < step < 1 else 0.0
+
+    def min_amount(self, symbol: str) -> float:
+        """거래소가 허용하는 최소 주문 수량 (알 수 없으면 0)."""
+        market = self.markets.get(symbol) or {}
+        lim = float(((market.get("limits") or {}).get("amount") or {}).get("min") or 0.0)
+        # 일부 종목은 limits.min 이 비어 있고 수량 단위(precision)만 있다 — 그 단위가 사실상 최소 수량
+        step = float((market.get("precision") or {}).get("amount") or 0.0)
+        if 0 < step < 1:
+            lim = max(lim, step)
+        return lim
+
     # ── 계좌 ─────────────────────────────────────────────────────────────────
 
     async def fetch_balance(self) -> Dict[str, Any]:
         """USDT 잔고 조회"""
         bal = await self._exchange.fetch_balance({"type": "swap"})
+        usdt = bal.get("USDT") or {}
+        # 데모 등에서 자금이 USDT 가 아닌 다른 코인(예: SUSDT)으로 잡혀 있는지 확인할 수 있게 전체 코인도 돌려준다
+        coins = []
+        for code, v in bal.items():
+            if code in ("info", "free", "used", "total", "debt", "timestamp", "datetime"):
+                continue
+            if isinstance(v, dict) and float(v.get("total") or 0) != 0:
+                coins.append({"coin": code, "total": float(v.get("total") or 0),
+                              "free": float(v.get("free") or 0),
+                              "used": float(v.get("used") or 0)})
         return {
-            "total": bal.get("USDT", {}).get("total", 0.0),
-            "free": bal.get("USDT", {}).get("free", 0.0),
-            "used": bal.get("USDT", {}).get("used", 0.0),
+            "total": float(usdt.get("total") or 0.0),
+            "free": float(usdt.get("free") or 0.0),
+            "used": float(usdt.get("used") or 0.0),
+            "coins": coins,
         }
 
     async def fetch_positions(self, symbol: str) -> List[Dict[str, Any]]:
@@ -163,7 +194,7 @@ class BitgetRest:
                 "unrealized_pnl": float(p.get("unrealizedPnl") or 0),
                 "margin": float(p.get("initialMargin") or 0),
                 "leverage": float(p.get("leverage") or 1),
-                "margin_mode": p.get("marginMode", "isolated"),
+                "margin_mode": p.get("marginMode") or "",
             })
         return result
 
@@ -187,7 +218,8 @@ class BitgetRest:
         if trade_side == "close" or reduce_only:
             params["reduceOnly"] = True
         if not self.is_uta:
-            params["marginMode"] = self.margin_mode  # 클래식: 격리/교차 (UTA 는 계정 설정)
+            # 클래식: 격리/교차. ccxt 는 'isolated' 외에는 'cross' 만 교차로 인식한다 ('crossed' 는 격리가 됨)
+            params["marginMode"] = "isolated" if self.margin_mode == "isolated" else "cross"
         if tif == "post_only":
             params["postOnly"] = True
         elif tif == "ioc":
@@ -272,11 +304,16 @@ class BitgetRest:
         mm = "crossed" if mm in ("cross", "crossed") else "isolated"
         self.margin_mode = mm
         ok = True
-        # hedge_mode: long/short 각각 레버리지 설정
-        for hold_side in ("long", "short"):
+        # UTA 는 별도의 '마진 모드 변경' API 가 없고, set-leverage 의 marginMode 로 심볼별 격리/교차가 정해진다.
+        # marginMode 를 생략하면 교차(cross)가 기본이므로 반드시 명시해야 한다.
+        # 격리 + 헤지 모드에서는 방향(posSide)별로 따로 설정한다.
+        sides = ("long", "short") if (not self.is_uta or mm == "isolated") else ("long",)
+        for hold_side in sides:
             try:
                 if self.is_uta:
-                    params = {"posSide": hold_side}
+                    params = {"marginMode": mm}
+                    if mm == "isolated":
+                        params["posSide"] = hold_side
                 else:
                     params = {"marginMode": mm, "holdSide": hold_side}
                 await self._exchange.set_leverage(leverage, symbol, params)
@@ -284,6 +321,21 @@ class BitgetRest:
                 ok = False
                 self._warn(f"레버리지 설정 실패({hold_side} {leverage}x): {exc}")
         return ok
+
+    async def fetch_margin_mode(self, symbol: str) -> Optional[str]:
+        """거래소에 실제로 설정된 심볼의 마진 모드('isolated'|'crossed'). UTA 만 조회, 못 구하면 None."""
+        if not self.is_uta:
+            return None
+        try:
+            res = await self._exchange.privateUtaGetV3AccountSettings()
+            market_id = (self.markets.get(symbol) or {}).get("id") or ""
+            for c in (res.get("data") or {}).get("symbolConfigList") or []:
+                if c.get("symbol") == market_id and str(c.get("category", "")).upper() == "USDT-FUTURES":
+                    mm = str(c.get("marginMode") or "").lower()
+                    return "isolated" if mm.startswith("isolated") else "crossed" if mm else None
+        except Exception as exc:
+            self._warn(f"마진 모드 조회 실패: {exc}")
+        return None
 
     async def set_position_mode(self, symbol: str, hedge: bool = True) -> bool:
         """hedge_mode 설정 (양매매 필수). 포지션·주문이 있으면 거래소가 거부할 수 있다."""

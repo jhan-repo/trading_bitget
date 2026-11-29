@@ -169,6 +169,215 @@ def test_entry_is_real_order_and_stop_waits_then_exits_and_reenters(env) -> None
     asyncio.run(scenario())
 
 
+def test_first_entry_amount_sets_lot_and_martingale_base(env) -> None:
+    async def scenario() -> None:
+        await db.init(str(env / "t4.db"))
+        rest = FakeRest()
+        cfg = _config(rest)
+        cfg["grid"]["lot_multiplier"] = 1.2
+        strat = GridMartingaleStrategy(cfg)
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            # 대시보드: 금액 596.769 USDT + 롱 → 수량 0.01 이 아니라 금액÷현재가
+            shared.update_state(cmd_first_entry_usdt=1193.538, cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert rest.calls[0]["qty"] == pytest.approx(0.02, rel=1e-4)
+            assert strat.initial_lot == pytest.approx(0.02, rel=1e-4)
+            # 마틴게일 2회차 = 1회차 × 1.2
+            assert strat._get_lot(2) == pytest.approx(0.02 * 1.2, rel=1e-4)
+            assert shared.get_state().first_entry_usdt == pytest.approx(1193.538)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_first_entry_rounds_to_nearest_step_not_down(env) -> None:
+    """10 USDT 는 0.0001 BTC(5.97 USDT, 내림)가 아니라 가장 가까운 0.0002 BTC 로 진입한다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t7.db"))
+        rest = FakeRest()
+        rest.qty_step = lambda symbol: 0.0001            # type: ignore[attr-defined]
+        rest.min_amount = lambda symbol: 0.0001          # type: ignore[attr-defined]
+        cfg = _config(rest)
+        cfg["grid"]["lot_multiplier"] = 1.2
+        strat = GridMartingaleStrategy(cfg)
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            shared.update_state(cmd_first_entry_usdt=10.0, cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert rest.calls[0]["qty"] == pytest.approx(0.0002)
+            # 마틴게일은 반올림 전 수량(0.0001676)에서 키운다: 2회차 0.000201→0.0002, 5회차 0.000347→0.0003
+            assert strat._get_lot(2) == pytest.approx(0.0002)
+            assert strat._get_lot(5) == pytest.approx(0.0003)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_cost_basis_is_kept_for_reentry_and_martingale(env) -> None:
+    """첫 진입 cost 가 재진입에도, 마틴게일 각 회차에도 USDT 기준으로 유지된다."""
+    rest = FakeRest()
+    rest.qty_step = lambda symbol: 0.0001                # type: ignore[attr-defined]
+    rest.min_amount = lambda symbol: 0.0001              # type: ignore[attr-defined]
+    cfg = _config(rest)
+    cfg["grid"].update({"lot_multiplier": 1.2, "first_entry_usdt": 120.0})
+    strat = GridMartingaleStrategy(cfg)
+    strat._rest = rest
+    strat._last_ticker_price = 60000.0
+    # 재진입: 같은 120 USDT 를 그 시점 가격으로 환산 (가격이 달라지면 수량만 달라진다)
+    assert strat._lot_from_usdt(strat.first_entry_usdt) == pytest.approx(0.002)      # 120/60000
+    strat._last_ticker_price = 40000.0
+    assert strat._lot_from_usdt(strat.first_entry_usdt) == pytest.approx(0.003)      # 120/40000
+    # 마틴게일: N회차 cost = 120 × 1.2^(N-1) 을 그 회차 진입가로 환산
+    assert strat._get_lot(1, 60000.0) == pytest.approx(0.002)
+    assert strat._get_lot(2, 60000.0) == pytest.approx(0.0024)                       # 144 USDT
+    assert strat._get_lot(2, 48000.0) == pytest.approx(0.003)                        # 144/48000
+    assert strat._get_lot(3, 60000.0) == pytest.approx(0.0029)                       # 172.8/60000=0.00288
+
+
+def _margin_rest(initial: str, stuck: bool = False) -> FakeRest:
+    rest = FakeRest()
+    rest.mode = initial
+    rest.mm_calls = []
+
+    async def fetch_margin_mode(symbol):
+        return rest.mode
+
+    async def set_margin_mode(symbol, mm=None):
+        return True
+
+    async def set_leverage(symbol, lev, mm=None):
+        rest.mm_calls.append((lev, mm))
+        if not stuck:
+            rest.mode = mm
+        return True
+    rest.fetch_margin_mode = fetch_margin_mode            # type: ignore[attr-defined]
+    rest.set_margin_mode = set_margin_mode                # type: ignore[attr-defined]
+    rest.set_leverage = set_leverage                      # type: ignore[attr-defined]
+    return rest
+
+
+def test_dashboard_margin_mode_is_applied_before_entry(env) -> None:
+    async def scenario() -> None:
+        await db.init(str(env / "t8.db"))
+        rest = _margin_rest("crossed")          # 거래소는 교차 상태
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_margin_mode="isolated", cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert rest.mm_calls == [(1, "isolated")]
+            assert shared.get_state().margin_mode == "isolated"
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_margin_mode_failure_blocks_entry(env) -> None:
+    """모드가 바뀌지 않으면(포지션 보유 등) 다른 모드로 몰래 진입하지 않는다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t9.db"))
+        rest = _margin_rest("crossed", stuck=True)
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_margin_mode="isolated", cmd_start_long=True)
+            await _wait_for(lambda: "바꾸지 못했습니다" in shared.get_state().last_error)
+            await asyncio.sleep(0.5)
+            assert len(rest.calls) == 0 and strat._awaiting_entry
+            assert len(rest.mm_calls) == 1            # 같은 명령을 무한 재시도하지 않는다
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_margin_mode_command_travels_over_ui_bridge(tmp_path, monkeypatch) -> None:
+    from utils import instance
+    monkeypatch.setenv("TRADING_ROLE", "ui")
+    monkeypatch.setenv("TRADING_PROFILE", "demo")
+    path = tmp_path / "cmd.json"
+    monkeypatch.setattr(instance, "cmd_file", lambda profile: path)
+    shared.update_state(cmd_start_long=True, cmd_margin_mode="cross")
+    import json
+    assert json.loads(path.read_text()) == {"cmd_start_long": True, "cmd_margin_mode": "crossed"}
+    assert shared.normalize_margin_mode("Isolated") == "isolated"
+    assert shared.normalize_margin_mode("zzz") == ""
+
+
+def test_first_entry_amount_too_small_is_rejected(env) -> None:
+    async def scenario() -> None:
+        await db.init(str(env / "t5.db"))
+        rest = FakeRest()
+        rest.min_amount = lambda symbol: 0.001          # type: ignore[attr-defined]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            shared.update_state(cmd_first_entry_usdt=10.0, cmd_start_long=True)   # 0.000167 < 0.001
+            await _wait_for(lambda: "너무 작습니다" in shared.get_state().last_error)
+            await _wait_for(lambda: strat._awaiting_entry)
+            assert len(rest.calls) == 0
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_first_entry_below_precision_gives_min_cost_hint(env) -> None:
+    """ccxt 가 '최소 수량 정밀도' 예외를 던져도 원인(최소 cost)을 알려 준다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t6.db"))
+        rest = FakeRest()
+
+        def _prec(symbol, qty):
+            raise RuntimeError("bitget amount of BTC/USDT:USDT must be greater than "
+                               "minimum amount precision of 0.0001")
+        rest.amount_to_precision = _prec                 # type: ignore[attr-defined]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            await strat.on_ticker(59676.9, 1)
+            shared.update_state(cmd_first_entry_usdt=3.0, cmd_start_long=True)
+            await _wait_for(lambda: "너무 작습니다" in shared.get_state().last_error)
+            assert "금액을 늘려" in shared.get_state().last_error
+            await _wait_for(lambda: strat._awaiting_entry)
+            assert len(rest.calls) == 0
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
 def test_order_rejection_keeps_engine_alive_and_waits_for_retry(env) -> None:
     async def scenario() -> None:
         await db.init(str(env / "t2.db"))

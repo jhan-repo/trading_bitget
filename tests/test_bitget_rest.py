@@ -69,6 +69,55 @@ def test_uta_orders_skip_margin_mode() -> None:
     assert "marginMode" not in ex.created["params"]
 
 
+class _LevEx(_Ex):
+    def __init__(self, mode: str = "crossed") -> None:
+        super().__init__()
+        self.lev_calls: list = []
+        self.mode = mode
+        self.markets = {"BTC/USDT:USDT": {"id": "BTCUSDT"}}
+
+    async def set_leverage(self, leverage: Any, symbol: Any, params: Any = None) -> Dict[str, Any]:
+        self.lev_calls.append((leverage, symbol, dict(params or {})))
+        return {}
+
+    async def privateUtaGetV3AccountSettings(self) -> Dict[str, Any]:
+        return {"data": {"symbolConfigList": [
+            {"category": "USDT-FUTURES", "symbol": "ETHUSDT", "marginMode": "crossed"},
+            {"category": "USDT-FUTURES", "symbol": "BTCUSDT", "marginMode": self.mode}]}}
+
+
+def test_uta_set_leverage_sends_isolated_margin_mode_per_side() -> None:
+    """UTA ? marginMode ? ???? ??? ?? ? ??? ??? ???? ???? ??."""
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _LevEx()
+    r._exchange = ex  # type: ignore[assignment]
+    r.is_uta = True
+    assert asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "isolated")) is True
+    assert [c[2] for c in ex.lev_calls] == [
+        {"marginMode": "isolated", "posSide": "long"},
+        {"marginMode": "isolated", "posSide": "short"},
+    ]
+
+
+def test_uta_set_leverage_crossed_single_call() -> None:
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _LevEx()
+    r._exchange = ex  # type: ignore[assignment]
+    r.is_uta = True
+    asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "crossed"))
+    assert [c[2] for c in ex.lev_calls] == [{"marginMode": "crossed"}]
+
+
+def test_fetch_margin_mode_reads_symbol_config() -> None:
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _LevEx(mode="isolated")
+    r._exchange = ex  # type: ignore[assignment]
+    r.is_uta = True
+    assert asyncio.run(r.fetch_margin_mode("BTC/USDT:USDT")) == "isolated"
+    ex.mode = "crossed"
+    assert asyncio.run(r.fetch_margin_mode("BTC/USDT:USDT")) == "crossed"
+
+
 def test_permission_write_from_authorities() -> None:
     r, ex = _rest()
     ex.account_info = ["cpor", "coow"]
@@ -97,3 +146,39 @@ def test_permission_probe_write_key_gets_order_not_found() -> None:
     ex.cancel_exc = ccxt.OrderNotFound("40109 order not found")
     info = asyncio.run(r.check_permissions("BTC/USDT:USDT"))
     assert info["level"] == perm.LEVEL_WRITE and info["source"] == "probe"
+
+
+class _AcctEx(_Ex):
+    def __init__(self, uta_equity: str, classic_equity: str) -> None:
+        super().__init__()
+        self._u, self._c = uta_equity, classic_equity
+
+    async def privateUtaGetV3AccountSettings(self) -> Dict[str, Any]:
+        return {"data": {"accountMode": "hybrid"}}
+
+    async def privateUtaGetV3AccountAssets(self, params: Any = None) -> Dict[str, Any]:
+        return {"data": {"usdtEquity": self._u, "assets": []}}
+
+    async def privateMixGetV2MixAccountAccounts(self, params: Any = None) -> Dict[str, Any]:
+        return {"data": [{"marginCoin": "USDT", "accountEquity": self._c, "available": self._c}]}
+
+
+def _detect(uta_eq: str, classic_eq: str) -> bool:
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _AcctEx(uta_eq, classic_eq)
+    r._exchange = ex  # type: ignore[assignment]
+    return asyncio.run(r.detect_account_type())
+
+
+def test_funds_only_in_classic_futures_routes_to_classic_api() -> None:
+    # UTA 설정은 조회되지만 UTA 자산 0, 클래식 선물에만 10000 USDT → 클래식 API 로 주문해야 증거금이 잡힌다
+    assert _detect("0", "10000") is False
+
+
+def test_uta_with_funds_stays_uta() -> None:
+    assert _detect("10000", "0") is True
+    assert _detect("10000", "500") is True
+
+
+def test_empty_everywhere_keeps_uta() -> None:
+    assert _detect("0", "0") is True

@@ -47,7 +47,7 @@ async def _fetch_orders(days: int) -> list:
     conn = await db.get_conn()
     since_ms = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp() * 1000)
     async with conn.execute(
-        "SELECT * FROM orders WHERE symbol=? AND status='filled' AND created_at>=? ORDER BY created_at",
+        "SELECT * FROM orders WHERE symbol=? AND status IN ('filled','closed') AND created_at>=? ORDER BY created_at",
         (symbol, since_ms),
     ) as cur:
         rows = await cur.fetchall()

@@ -61,6 +61,11 @@ class SharedState:
     available_usdt: float = 0.0
     total_equity: float = 0.0
     total_margin_used: float = 0.0
+    balance_coins: List[Dict[str, Any]] = field(default_factory=list)  # 잔고가 있는 모든 코인
+    balance_updated_at: float = 0.0     # 마지막 잔고 조회 성공 시각
+    balance_error: str = ""             # 잔고 조회 실패 사유 (성공하면 빈 문자열)
+    margin_mode: str = ""               # 거래소에 실제 적용된 마진 모드 isolated|crossed ('' = 확인 불가)
+    leverage: int = 0                   # 적용 레버리지 (필요 증거금 안내용)
 
     # ── 엔진 상태 ─────────────────────────────
     is_running: bool = False
@@ -75,6 +80,10 @@ class SharedState:
     engine_start_time: float = 0.0
     awaiting_entry: bool = False       # 대시보드에서 첫 진입 방향을 기다리는 중
     initial_direction: str = ""         # 이번 사이클에 고른 첫 진입 방향 long/short
+    first_entry_usdt: float = 0.0       # 첫 진입 금액(USDT, 명목가치). 0 이면 initial_lot 사용
+    lot_multiplier: float = 1.2         # 마틴게일 배수 (대시보드 안내용)
+    qty_step: float = 0.0               # 거래소 수량 최소 단위 (예: BTC 0.0001, 0=알 수 없음)
+    min_order_qty: float = 0.0          # 거래소 최소 주문 수량 (대시보드 안내용, 0=알 수 없음)
 
     # ── 오늘 통계 ─────────────────────────────
     today_realized_pnl: float = 0.0
@@ -98,6 +107,8 @@ class SharedState:
     cmd_close_all_confirmed: bool = False
     cmd_start_long: bool = False
     cmd_start_short: bool = False
+    cmd_first_entry_usdt: float = 0.0   # 시작 명령과 함께 오는 첫 진입 금액(USDT). 0 = 지정 없음
+    cmd_margin_mode: str = ""           # 시작 명령과 함께 오는 마진 모드 isolated|crossed. '' = 변경 없음
 
     # ── 에러 메시지 ───────────────────────────
     last_error: str = ""
@@ -117,6 +128,19 @@ _CMD_KEYS = (
     "cmd_pause", "cmd_resume", "cmd_close_all", "cmd_close_all_confirmed",
     "cmd_start_long", "cmd_start_short",
 )
+_CMD_VALUE_KEYS = ("cmd_first_entry_usdt",)   # 값을 싣는 명령 (0 이하는 무시)
+_CMD_STR_KEYS = ("cmd_margin_mode",)          # 문자열 값을 싣는 명령 (빈 값은 무시)
+_MARGIN_MODES = ("isolated", "crossed")
+
+
+def normalize_margin_mode(value: Any) -> str:
+    """isolated|crossed 로 정규화. 알 수 없으면 ''."""
+    v = str(value or "").strip().lower()
+    if v in ("isolated", "isolate"):
+        return "isolated"
+    if v in ("cross", "crossed"):
+        return "crossed"
+    return ""
 _STALE_SEC = 6.0
 _ui_cache: Dict[str, Any] = {"mtime": 0.0, "state": None}
 
@@ -166,6 +190,17 @@ def _apply_commands() -> None:
         for k in _CMD_KEYS:
             if cmds.get(k):
                 setattr(_state, k, True)
+        for k in _CMD_VALUE_KEYS:
+            try:
+                v = float(cmds.get(k) or 0)
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                setattr(_state, k, v)
+        for k in _CMD_STR_KEYS:
+            mm = normalize_margin_mode(cmds.get(k))
+            if mm:
+                setattr(_state, k, mm)
 
 
 def publish_now() -> None:
@@ -235,7 +270,18 @@ def get_state() -> SharedState:
 def update_state(**kwargs: Any) -> None:
     """상태 업데이트 (thread-safe). UI 프로세스의 cmd_* 는 명령 파일로 전달."""
     if _is_ui_role():
-        cmds = {k: bool(v) for k, v in kwargs.items() if k in _CMD_KEYS and v}
+        cmds: Dict[str, Any] = {k: bool(v) for k, v in kwargs.items() if k in _CMD_KEYS and v}
+        for k in _CMD_VALUE_KEYS:
+            try:
+                v = float(kwargs.get(k) or 0)
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                cmds[k] = v
+        for k in _CMD_STR_KEYS:
+            mm = normalize_margin_mode(kwargs.get(k))
+            if mm:
+                cmds[k] = mm
         if cmds:
             path = _cmd_path()
             try:

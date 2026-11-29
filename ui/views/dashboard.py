@@ -1,6 +1,8 @@
 """
 대시보드 — 실시간 포지션·P&L 모니터링
 """
+import time
+
 import streamlit as st
 import plotly.graph_objects as go
 
@@ -46,6 +48,34 @@ def render_live():
     awaiting = bool(getattr(s, "awaiting_entry", False))
     chosen = getattr(s, "initial_direction", "") or ""
 
+    # ── 계좌 잔고 (엔진이 5초마다 거래소에서 조회) ──
+    if s.is_running:
+        updated = float(getattr(s, "balance_updated_at", 0.0) or 0.0)
+        b1, b2, b3 = st.columns(3)
+        if updated:
+            b1.metric("사용 가능 USDT", f"{s.available_usdt:,.2f}")
+            b2.metric("총 자산 (USDT)", f"{s.total_equity:,.2f}")
+            b3.metric("사용 중 (증거금·주문)", f"{s.total_margin_used:,.2f}")
+            age = int(time.time() - updated)
+            st.caption(f"거래소 조회 기준 · {age}초 전" + (" (조회 지연 중)" if age > 30 else ""))
+        else:
+            b1.metric("사용 가능 USDT", "조회 중…")
+        mm = getattr(s, "margin_mode", "") or ""
+        if mm:
+            st.caption(f"마진 모드(거래소 실제): {'격리 (isolated)' if mm == 'isolated' else '교차 (cross)'}"
+                       f" · 레버리지 {getattr(s, 'leverage', 0) or '-'}x")
+        if getattr(s, "balance_error", ""):
+            st.warning(f"잔고 조회 실패: {s.balance_error}")
+        coins = [c for c in (getattr(s, "balance_coins", None) or []) if c.get("coin") != "USDT"]
+        if updated and s.total_equity <= 0:
+            if coins:
+                st.error("USDT 잔고는 0 이지만 다른 코인 잔고가 있습니다: "
+                         + ", ".join(f"{c['coin']} {c['total']:,.2f}" for c in coins)
+                         + " — 주문은 USDT 선물 증거금을 쓰므로 데모 자산 충전/이체를 확인하세요.")
+            else:
+                st.error("이 API 키의 계좌에 잔고가 없습니다. Bitget 데모 모드에서 자산(데모 자금) 충전을 확인하고, "
+                         "데모 모드 API 키로 로그인한 계정이 맞는지 확인하세요.")
+
     if not s.is_running:
         st.info("런처에서 이 인스턴스를 실행한 뒤, 여기서 첫 진입 방향을 고르고 시작하세요.")
     elif awaiting:
@@ -58,11 +88,85 @@ def render_live():
             format_func=lambda x: "롱" if x == "long" else "숏",
             key="first_entry_side",
         )
-        if st.button("▶ 시작", type="primary"):
-            if direction == "short":
-                update_state(cmd_start_short=True)
+        default_usdt = float(getattr(s, "first_entry_usdt", 0.0) or 0.0) or 100.0
+        amount = st.number_input(
+            "첫 진입 금액 (cost, USDT 기준)",
+            min_value=1.0, value=default_usdt, step=10.0, format="%.2f",
+            key="first_entry_usdt_input",
+            help="BTC 수량이 아니라 USDT 금액(cost = 수량 × 가격, 포지션 명목가치)입니다. "
+                 "필요 증거금 = cost ÷ 레버리지. "
+                 "이 cost 를 1회차로 보고, 추가 진입은 ⚙ 설정 → 그리드·마틴게일의 랏 배수만큼 곱해 커집니다.",
+        )
+        st.caption("※ 단위는 BTC 가 아니라 **USDT(cost)** 입니다. 수량(BTC)은 아래처럼 현재가로 자동 환산됩니다.")
+        margin_choice = st.radio(
+            "마진 모드",
+            ["isolated", "crossed"],
+            index=0,                                   # 기본값: 격리
+            horizontal=True,
+            format_func=lambda x: "격리 (isolated)" if x == "isolated" else "교차 (cross)",
+            key="first_entry_margin_mode",
+            help="시작을 누르면 이 모드로 거래소에 설정한 뒤 진입합니다. "
+                 "격리: 포지션별 증거금만 위험에 노출 · 교차: 계정 전체 잔고가 증거금 (청산 위험이 큼). "
+                 "이미 포지션·미체결 주문이 있으면 거래소가 모드 변경을 거부할 수 있습니다.",
+        )
+        actual_mm = getattr(s, "margin_mode", "") or ""
+        if actual_mm and actual_mm != margin_choice:
+            st.caption(f"현재 거래소 설정은 {'격리' if actual_mm == 'isolated' else '교차'} → 시작 시 "
+                       f"{'격리' if margin_choice == 'isolated' else '교차'}로 변경합니다.")
+        if margin_choice == "crossed":
+            st.warning("교차(cross)는 포지션이 불리해지면 계정 전체 잔고가 증거금으로 쓰여 청산 위험이 커집니다.")
+        mult = float(getattr(s, "lot_multiplier", 1.2) or 1.0)
+        step = float(getattr(s, "qty_step", 0.0) or 0.0)
+        base_coin = (s.symbol or "BTC").split("/")[0]
+        if s.last_price:
+            raw1 = amount / s.last_price
+            qty1 = round(max(1, round(raw1 / step)) * step, 10) if step else raw1
+            st.caption(
+                f"입력 cost {amount:,.2f} USDT = {raw1:.6f} {base_coin} (현재가 ${s.last_price:,.2f}) → "
+                f"주문 수량 {qty1:g} {base_coin} ≈ 실제 cost {qty1 * s.last_price:,.2f} USDT"
+                + (f" · 수량 단위 {step:g} {base_coin}(≈ {step * s.last_price:,.2f} USDT)에 가장 가깝게 반올림"
+                   if step else "")
+                + f" · 랏 배수 ×{mult:g}"
+            )
+            ladder = []
+            cum = 0.0
+            for n in range(1, 6):
+                raw = raw1 * mult ** (n - 1)
+                q = round(max(1, round(raw / step)) * step, 10) if step else raw
+                cum += q * s.last_price
+                ladder.append({"회차": n, f"수량({base_coin})": round(q, 8),
+                               "실제 cost(USDT)": round(q * s.last_price, 2),
+                               "누적 cost(USDT)": round(cum, 2)})
+        else:
+            ladder = [{"회차": n, "cost(USDT)": round(amount * mult ** (n - 1), 2)} for n in range(1, 6)]
+        with st.expander("마틴게일 진입 미리보기 (현재가 고정, 수량 단위 반올림 반영, 처음 5회차)"):
+            st.dataframe(ladder, hide_index=True, use_container_width=True)
+        min_qty = float(getattr(s, "min_order_qty", 0.0) or 0.0)
+        too_small = bool(min_qty and s.last_price and amount / s.last_price < min_qty)
+        if min_qty and s.last_price:
+            base = (s.symbol or "BTC").split("/")[0]
+            min_cost = min_qty * s.last_price
+            if too_small:
+                st.error(f"최소 주문 수량 {min_qty:g} {base} ≈ {min_cost:,.2f} USDT 보다 작습니다. "
+                         f"금액을 {min_cost:,.2f} USDT 이상으로 올려 주세요.")
             else:
-                update_state(cmd_start_long=True)
+                st.caption(f"최소 주문 cost ≈ {min_cost:,.2f} USDT ({min_qty:g} {base})")
+        lev = int(getattr(s, "leverage", 0) or 0)
+        if lev > 0:
+            need = amount / lev
+            avail = float(s.available_usdt or 0.0)
+            line = f"필요 증거금 ≈ {need:,.2f} USDT (cost {amount:,.2f} ÷ 레버리지 {lev}x) · 사용 가능 {avail:,.2f} USDT"
+            if getattr(s, "balance_updated_at", 0.0) and need > avail:
+                st.warning(line + " → 증거금이 부족해 주문이 거절될 수 있습니다 (25203).")
+            else:
+                st.caption(line)
+        if st.button("▶ 시작", type="primary", disabled=too_small):
+            if direction == "short":
+                update_state(cmd_start_short=True, cmd_first_entry_usdt=amount,
+                             cmd_margin_mode=margin_choice)
+            else:
+                update_state(cmd_start_long=True, cmd_first_entry_usdt=amount,
+                             cmd_margin_mode=margin_choice)
             st.toast("첫 진입을 시작했습니다.")
     elif chosen in ("long", "short"):
         label = "롱" if chosen == "long" else "숏"

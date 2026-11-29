@@ -164,6 +164,27 @@ def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
     }
 
 
+async def _balance_poller(rest: Any, interval: float = 5.0) -> None:
+    """계좌 잔고를 주기적으로 조회해 공유 상태(대시보드 표시용)에 반영한다. 실패해도 계속 돈다."""
+    from ui.state import update_state
+    while True:
+        try:
+            bal = await rest.fetch_balance()
+            update_state(
+                available_usdt=float(bal.get("free") or 0.0),
+                total_equity=float(bal.get("total") or 0.0),
+                total_margin_used=float(bal.get("used") or 0.0),
+                balance_coins=list(bal.get("coins") or []),
+                balance_updated_at=time.time(),
+                balance_error="",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            update_state(balance_error=str(exc)[:300])
+        await asyncio.sleep(interval)
+
+
 # ── 엔진 메인 루프 ─────────────────────────────────────────────────────────────
 async def engine_main() -> None:
     from core.data import database as db
@@ -290,10 +311,19 @@ async def engine_main() -> None:
     await rest.set_position_mode(symbol, hedge=True)
     await rest.set_margin_mode(symbol, margin_mode)
     await rest.set_leverage(symbol, leverage, margin_mode)
+    # 설정 요청이 실제로 반영됐는지 거래소 값을 다시 읽어 확인한다 (UTA 는 요청 누락 시 조용히 교차가 된다)
+    actual_mm = await rest.fetch_margin_mode(symbol)
     logger.info(
-        "계정 모드: hedge · margin=%s · leverage=%dx",
-        rest.margin_mode, leverage,
+        "계정 모드: hedge · margin 요청=%s · 거래소 실제=%s · leverage=%dx",
+        rest.margin_mode, actual_mm or "확인 불가", leverage,
     )
+    if actual_mm and actual_mm != rest.margin_mode:
+        warn = (f"마진 모드가 설정({rest.margin_mode})과 다르게 {actual_mm} 입니다. "
+                "포지션·미체결 주문이 있으면 거래소가 변경을 거부합니다 — 모두 정리한 뒤 엔진을 다시 시작하세요.")
+        logger.warning("%s", warn)
+        from ui.state import set_error
+        set_error(warn)
+    update_state(margin_mode=actual_mm or "")
 
     ws = BitgetWS(
         api_key=creds["key"],
@@ -363,6 +393,7 @@ async def engine_main() -> None:
         is_running=True, is_paused=False,
         paper_mode=False, symbol=symbol, strategy_name=strategy_name,
         profile=PROFILE,
+        leverage=leverage,
         engine_start_time=time.time(),
     )
     # 이 프로필 전용 UI(Streamlit)와 상태·명령을 주고받는 브릿지
@@ -375,6 +406,7 @@ async def engine_main() -> None:
     tasks = [
         asyncio.create_task(strategy.start(), name="strategy"),
         asyncio.create_task(ws.start(), name="ws"),
+        asyncio.create_task(_balance_poller(rest), name="balance"),
         asyncio.create_task(
             log_worker(
                 LOG_FILE, LOG_LEVEL, await db.get_conn(),
