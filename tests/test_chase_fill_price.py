@@ -1,7 +1,8 @@
-"""2026-11-30 21:15 데모 로그의 두 버그.
+"""2026-11-30 21:15 데모 로그의 체결가 버그, 그리고 추격 주문.
 
-롱 추격가 59718.6096 은 현재가 59295.9 보다 위다. 아래로 통과한 것이 아니므로
-시장가가 아니라 매수 지정가다. 체결 avg_price 0 을 평단에 섞으면
+롱 추격가 59718.6096 은 현재가 59295.9 보다 위다. 아직 위로 통과한 것이 아니므로
+시장가로 미리 사지 않는다. 그 매수 지정가는 호가 위에 있어 post_only 가
+거절되므로, 호가에 남을 수 있을 때만 건다. 체결 avg_price 0 을 평단에 섞으면
 평균이 29659 로 끌리고, 그 가짜 평균으로 스탑·역방향 그리드가 걸린다.
 """
 from __future__ import annotations
@@ -57,8 +58,10 @@ def test_adverse_through_stays_the_grid_direction() -> None:
     assert price_through("short", FIRST_AVG * (1 + 0.06 / 10), LAST + 500, kind="adverse") is True
 
 
-def test_chase_above_market_rests_as_a_buy() -> None:
+def test_chase_above_market_is_not_a_marketable_post_only() -> None:
+    """매수 지정가가 현재가보다 위면 post_only 가 거절된다. 통과 전엔 주문 없음."""
     through = price_through("long", CHASE_LEVEL, LAST, BID, ASK, kind="chase")
+    assert through is False
     plan = plan_resting_add(
         adverse_allowed=False,
         adverse_level=0.0,
@@ -72,11 +75,15 @@ def test_chase_above_market_rests_as_a_buy() -> None:
         resting_kind="",
         resting_price=0.0,
         resting_qty=0.0,
+        side="long",
+        last=LAST,
+        bid=BID,
+        ask=ASK,
     )
-    assert plan.action == "place" and plan.kind == "chase"
+    assert plan.action == "none" and plan.kind == "chase"
     assert plan.level == pytest.approx(CHASE_LEVEL)
 
-    # 이미 위로 통과한 추격만 시장가
+    # 이미 위로 통과한 추격만 시장가 한 번
     hit = plan_resting_add(
         adverse_allowed=False,
         adverse_level=0.0,
@@ -90,6 +97,10 @@ def test_chase_above_market_rests_as_a_buy() -> None:
         resting_kind="",
         resting_price=0.0,
         resting_qty=0.0,
+        side="long",
+        last=59740.0,
+        bid=59739.0,
+        ask=59741.0,
     )
     assert hit.action == "market" and hit.kind == "chase"
 

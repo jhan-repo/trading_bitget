@@ -2,12 +2,14 @@
 다음 추가 진입을 거래소에 미리 걸어 두는 판단.
 
 한 방향에 미체결 추가는 하나만 둔다.
-- 역방향 그리드가 허용되고 가격이 아직 레벨 안이면 그 가격에 post_only.
-- 아니면(추격만 허용될 때) 추격 가격에 post_only.
-- 가격이 그 추가의 방향으로 레벨을 이미 통과했으면 지정가를 두지 않고 시장가로 따라간다.
-  역방향(물타기): 롱은 last/bid 가 레벨보다 아래, 숏은 last/ask 가 레벨보다 위.
-  추격: 반대다. 롱 추격가가 시장보다 위에 있으면 아직 통과가 아니므로 매수 지정가로 둔다.
-  숏 추격가가 시장보다 아래에 있으면 매도 지정가로 둔다.
+- 지정가는 호가에 남을 수 있을 때만 건다.
+  매수(롱)는 최우선 매도보다 아래, 매도(숏)는 최우선 매수보다 위.
+  숏 추격가가 시장보다 아래면 매도 지정가는 바로 체결 쪽이라 post_only 가 거절된다.
+  그 가격은 내부에만 두고, 가격이 닿으면 시장가 한 번이다. 거절될 때마다 다시 걸지 않는다.
+- 역방향 그리드(롱은 평균가 아래, 숏은 평균가 위)는 그 조건에 맞으면 post_only 로 미리 둔다.
+- 가격이 그 추가의 방향으로 레벨을 이미 통과했으면 시장가 한 번.
+  역방향: 롱은 last/bid 가 레벨보다 아래, 숏은 last/ask 가 레벨보다 위.
+  추격: 반대다. 롱은 위로, 숏은 아래로. 아직 거기 전이면 주문 없음.
 - 평균가·간격·수량이 바뀌면 취소 후 다시 건다.
 - 추가가 막히면 즉시 취소한다. (눌림 경고, 일시정지, 최대 횟수, 청산, 반대 체제)
 """
@@ -39,11 +41,11 @@ def price_through(
     *,
     kind: str = "adverse",
 ) -> bool:
-    """그 추가 방향으로 레벨을 이미 지나갔는가. 같으면 통과가 아니다 (지정가가 걸릴 자리).
+    """그 추가 방향으로 레벨을 이미 지나갔는가. 같으면 통과가 아니다.
 
     adverse: 롱은 아래로, 숏은 위로 (평균가 반대편 물타기).
-    chase: 롱은 위로, 숏은 아래로 (본전 너머 한 칸). 롱 추격가가 현재가 위에 있으면
-    매수 지정가로 두고, 시장가가 아니다.
+    chase: 롱은 위로, 숏은 아래로 (본전 너머 한 칸).
+    아직 통과 전이어도, 그 지정가가 호가를 가로지르면 걸지 않는다 (limit_can_rest).
     """
     if level <= 0 or side not in ("long", "short"):
         return False
@@ -56,6 +58,47 @@ def price_through(
     if last > level:
         return True
     return ask > 0 and ask > level
+
+
+def limit_can_rest(
+    side: str,
+    level: float,
+    last: float,
+    bid: float = 0.0,
+    ask: float = 0.0,
+) -> bool:
+    """post_only 가 즉시 체결되지 않고 호가에 남을 수 있는가.
+
+    매수는 최우선 매도호가(없으면 현재가)보다 아래, 매도는 최우선 매수호가보다 위.
+    같으면 남을 수 없다 — 그 호가를 바로 받는 주문이다.
+    """
+    if level <= 0 or side not in ("long", "short"):
+        return False
+    if side == "long":
+        cap = ask if ask > 0 else last
+        return cap > 0 and level < cap
+    floor_px = bid if bid > 0 else last
+    return floor_px > 0 and level > floor_px
+
+
+def price_arrived(
+    side: str,
+    level: float,
+    last: float,
+    bid: float = 0.0,
+    ask: float = 0.0,
+    *,
+    kind: str = "adverse",
+) -> bool:
+    """추가 방향으로 레벨에 닿았는가. 같음도 포함한다 (통과는 같음을 빼 둔다)."""
+    if level <= 0 or side not in ("long", "short"):
+        return False
+    down = (side == "long") != (kind == "chase")
+    if down:
+        ref = last if last > 0 else bid
+        return ref > 0 and ref <= level
+    ref = last if last > 0 else ask
+    return ref > 0 and ref >= level
 
 
 def _near(a: float, b: float) -> bool:
@@ -78,6 +121,10 @@ def plan_resting_add(
     resting_kind: str,
     resting_price: float,
     resting_qty: float,
+    side: str = "",
+    last: float = 0.0,
+    bid: float = 0.0,
+    ask: float = 0.0,
 ) -> RestPlan:
     """미체결 추가 주문을 어떻게 맞출지.
 
@@ -101,6 +148,21 @@ def plan_resting_add(
         if has_resting:
             return RestPlan("cancel", reason="추가 중단 — 미체결 취소")
         return RestPlan("none", reason="추가 없음")
+
+    # 호가를 가로지르는 post_only 는 거래소가 바로 취소하고, 다음 틱이 다시 건다.
+    # 레벨에 닿았으면 시장가 한 번. 아직 전이면 주문 없이 기다린다.
+    if side in ("long", "short") and not limit_can_rest(side, level, last, bid, ask):
+        if price_arrived(side, level, last, bid, ask, kind=kind):
+            return RestPlan(
+                "market", kind, level, qty,
+                "레벨 도달 — 지정가는 호가를 가로지르므로 시장가 한 번",
+            )
+        if has_resting:
+            return RestPlan(
+                "cancel", kind, level, qty,
+                "지정가가 호가에 남지 않음 — 취소하고 대기",
+            )
+        return RestPlan("none", kind, level, qty, "아직 레벨 전 — 호가에 두지 않음")
 
     if not has_resting:
         return RestPlan("place", kind, level, qty, "지정가 선주문")
