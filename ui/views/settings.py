@@ -241,16 +241,18 @@ with tab3:
     col1, col2 = st.columns(2)
     with col1:
         first_entry_usdt = st.number_input(
-            "첫 진입 금액 기본값 (cost, USDT 기준 · 0=아래 랏 사용)",
+            "첫 진입 금액 (cost, USDT) — 매매 페이지와 같은 값",
             value=float(g.get("first_entry_usdt", 0.0) or 0.0),
             step=10.0, min_value=0.0,
-            help="BTC 수량이 아니라 USDT 금액(cost = 수량 × 가격)입니다. 대시보드 '첫 진입'의 기본 금액이며, "
-                 "0보다 크면 '최초 진입 랏' 대신 cost ÷ 현재가로 수량을 계산하고, "
-                 "추가 진입은 이 수량 × 랏 배수로 커집니다.",
+            help="USDT 명목가치입니다. 매매 페이지 칸의 기본값이며, 첫 진입과 자동 재진입이 "
+                 "이 금액 ÷ 그 시점 가격으로 수량을 계산합니다. 0 이하면 실주문으로 들어가지 않습니다.",
         )
-        initial_lot = st.number_input("최초 진입 랏 (수량, 코인 단위 — 위 cost 가 0일 때만 사용)",
-                                       value=float(g.get("initial_lot", 0.01)),
-                                       step=0.001, format="%.4f")
+        initial_lot = st.number_input(
+            "최초 진입 랏 (백테스트용 수량, 코인 단위)",
+            value=float(g.get("initial_lot", 0.01)),
+            step=0.001, format="%.4f",
+            help="실주문 첫 진입·재진입·마틴게일은 이 수량을 쓰지 않습니다. 백테스트가 참고합니다.",
+        )
         lot_mult = st.number_input("랏 배수 (마틴게일)",
                                     value=float(g.get("lot_multiplier", 1.2)),
                                     step=0.1, min_value=1.0)

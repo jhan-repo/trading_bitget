@@ -129,7 +129,7 @@ class SharedState:
     awaiting_entry: bool = False       # 대시보드에서 첫 진입 방향을 기다리는 중
     cycle_status_ko: str = ""           # 첫 진입 대기 / Bitget 기준으로 포지션 진행 중
     initial_direction: str = ""         # 이번 사이클에 고른 첫 진입 방향 long/short
-    first_entry_usdt: float = 0.0       # 첫 진입 금액(USDT, 명목가치). 0 이면 initial_lot 사용
+    first_entry_usdt: float = 0.0       # 첫 진입 금액(USDT, 명목가치). 0 이하면 진입하지 않음
     lot_multiplier: float = 1.2         # 마틴게일 배수 (대시보드 안내용)
     qty_step: float = 0.0               # 거래소 수량 최소 단위 (예: BTC 0.0001, 0=알 수 없음)
     min_order_qty: float = 0.0          # 거래소 최소 주문 수량 (대시보드 안내용, 0=알 수 없음)

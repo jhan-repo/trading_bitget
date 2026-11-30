@@ -534,6 +534,7 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _i("expand_start", 1, 99)
     _b("expand_interval")
     _f("lot_multiplier", 1.0, 10.0)
+    _f("first_entry_usdt", 0.0, 1_000_000_000.0)
     _i("max_entries_per_side", 1, 99)
     _f("basket_tp", 0.001, 1.0)
     _f("basket_sl", 0.0, 1.0)

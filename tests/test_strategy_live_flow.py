@@ -19,6 +19,7 @@ from ui import state as shared
 
 SYMBOL = "BTC/USDT:USDT"
 TAKER = 0.0006
+FAKE_PRICE = 59676.9
 
 
 class FakeRest:
@@ -116,16 +117,28 @@ def _config(rest: FakeRest) -> Dict[str, Any]:
     return {
         "symbol": SYMBOL, "leverage": 1, "investment_usdt": 100.0,
         "direction_tf": "5m", "entry_tf": "1m", "_rest": rest,
-        "grid": {"initial_lot": 0.01, "profit_trail": True,
-                 "trail_activate_pct": 0.003, "basket_tp": 5.0, "basket_sl": 0.0},
+        "grid": {
+            "initial_lot": 0.01,
+            # 0.01 BTC × 가짜 현재가. 가격이 FAKE_PRICE 이면 기존 테스트의 수량 0.01 과 같다.
+            "first_entry_usdt": 0.01 * FAKE_PRICE,
+            "profit_trail": True,
+            "trail_activate_pct": 0.003, "basket_tp": 5.0, "basket_sl": 0.0,
+        },
         "risk": {"max_loss_pct": 0.9, "volatility_pause": False},
     }
+
+
+def reset_shared(price: float = FAKE_PRICE) -> None:
+    """테스트용 공유 상태. 진입 금액은 이 가격으로 나눈다."""
+    shared._state = shared.SharedState()
+    if price > 0:
+        shared.update_state(last_price=price)
 
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(gm, "_SYNC_QUIET_SEC", 0.05)
-    shared._state = shared.SharedState()
+    reset_shared()
     return tmp_path
 
 
@@ -674,7 +687,9 @@ def test_grid_add_entry_fires_on_tick_without_bar_close(env) -> None:
             await _wait_for(lambda: strat._tracker.long_entries == 2)
             markets = [c for c in rest.calls if c["type"] == "market" and c["trade"] == "open"]
             assert len(markets) == 2
-            assert markets[-1]["hold"] == "long" and markets[-1]["qty"] == pytest.approx(strat._get_lot(2))
+            assert markets[-1]["hold"] == "long" and markets[-1]["qty"] == pytest.approx(
+                strat._get_lot(2, level - 100)
+            )
 
             # 같은 가격에서 시장가를 한 번 더 내지 않는다. 다음 칸 지정가는 더 아래다.
             await strat.on_ticker(level - 100, 4)
@@ -809,6 +824,160 @@ def test_unknown_order_outcome_resyncs_position_instead_of_resending(env) -> Non
             assert strat._tracker.long_avg_price == pytest.approx(58000.0)
             assert len(rest.calls) == before               # 결과 불명 주문은 다시 보내지 않았다
             assert "결과 불명" in shared.get_state().last_error
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def _step_qty(usdt: float, price: float, mult: float = 1.0, step: float = 0.0001) -> float:
+    raw = usdt * mult / price
+    return round(max(1, round(raw / step)) * step, 10)
+
+
+def test_persist_first_entry_usdt_keeps_other_grid_fields(tmp_path, monkeypatch) -> None:
+    """첫 진입 금액만 프로필 설정에 남기고 간격·손절 한도는 그대로 둔다."""
+    from utils import instance as inst
+
+    path = tmp_path / "settings.demo.yaml"
+    path.write_text(
+        "grid:\n  initial_lot: 0.01\n  basket_sl: 0.15\n  base_interval: 0.06\n"
+        "risk:\n  max_loss_pct: 0.3\n"
+        "trading:\n  symbol: BTC\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(inst, "settings_path", lambda profile: path)
+    monkeypatch.delenv("TRADING_PROFILE", raising=False)
+    assert inst.persist_first_entry_usdt(100.0, "demo") is True
+    loaded = inst.load_settings("demo")
+    assert loaded["grid"]["first_entry_usdt"] == pytest.approx(100.0)
+    assert loaded["grid"]["initial_lot"] == pytest.approx(0.01)
+    assert loaded["grid"]["basket_sl"] == pytest.approx(0.15)
+    assert loaded["grid"]["base_interval"] == pytest.approx(0.06)
+    assert loaded["risk"]["max_loss_pct"] == pytest.approx(0.3)
+    assert inst.persist_first_entry_usdt(100.0, "demo") is True
+    assert inst.persist_first_entry_usdt(999.0, None) is False
+    assert inst.load_settings("demo")["grid"]["first_entry_usdt"] == pytest.approx(100.0)
+
+
+def test_start_uses_saved_usdt_not_initial_lot(env) -> None:
+    """시작 명령에 금액을 다시 싣지 않아도, 설정에 남은 USDT 로 수량을 계산한다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t_saved_usdt.db"))
+        rest = FakeRest()
+        rest.price = 50000.0
+        cfg = _config(rest)
+        cfg["grid"]["first_entry_usdt"] = 100.0
+        cfg["grid"]["initial_lot"] = 0.01
+        reset_shared(50000.0)
+        strat = GridMartingaleStrategy(cfg)
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert rest.calls[0]["qty"] == pytest.approx(0.002)
+            assert rest.calls[0]["qty"] != pytest.approx(0.01)
+            assert strat.first_entry_usdt == pytest.approx(100.0)
+            assert shared.get_state().first_entry_usdt == pytest.approx(100.0)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_zero_usdt_does_not_open_initial_lot(env) -> None:
+    """금액이 없으면 initial_lot 0.01 로 들어가지 않고 매매 페이지에서 기다린다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t_zero_usdt.db"))
+        rest = FakeRest()
+        rest.price = 59550.8
+        cfg = _config(rest)
+        cfg["grid"]["first_entry_usdt"] = 0.0
+        cfg["grid"]["initial_lot"] = 0.01
+        reset_shared(59550.8)
+        strat = GridMartingaleStrategy(cfg)
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_start_long=True)
+            await _wait_for(
+                lambda: "첫 진입 금액" in shared.get_state().last_error and strat._awaiting_entry
+            )
+            await asyncio.sleep(0.4)
+            assert rest.calls == []
+            assert strat._awaiting_entry
+            assert "initial_lot" in shared.get_state().last_error
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_restart_reentry_uses_saved_usdt_at_the_new_price(env) -> None:
+    """재시작 후 남은 포지션을 인수한 뒤 청산하면, 재진입은 저장 금액 ÷ 새 가격이다.
+
+    칸의 금액을 바꾸면 직전 체결 수량이나 initial_lot 0.01 이 아니라 그 금액을 쓴다.
+    """
+    import json
+
+    async def scenario() -> None:
+        await db.init(str(env / "t_reentry_usdt.db"))
+        rest = FakeRest()
+        rest.qty_step = lambda symbol: 0.0001            # type: ignore[attr-defined]
+        rest.min_amount = lambda symbol: 0.0001          # type: ignore[attr-defined]
+        price = 59550.8
+        rest.price = price
+        rest.pos["long"] = [0.0009, price]
+        cfg = _config(rest)
+        cfg["leverage"] = 10
+        cfg["grid"].update({
+            "first_entry_usdt": 100.0,
+            "initial_lot": 0.01,
+            "lot_multiplier": 1.2,
+            "profit_trail": False,
+            "chase_adds": False,
+            "adverse_martingale": False,
+        })
+        reset_shared(price)
+        strat = GridMartingaleStrategy(cfg)
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and not strat._awaiting_entry)
+            assert len(rest.calls) == 0
+            assert strat._tracker.long_qty == pytest.approx(0.0009)
+            assert strat.first_entry_usdt == pytest.approx(100.0)
+            # 남은 0.0009 × 1.2(0.0011) 이나 initial_lot 0.01 × 1.2(0.012) 가 아니다
+            assert strat._get_lot(2, price) == pytest.approx(_step_qty(100.0, price, 1.2))
+            assert strat._get_lot(2, price) == pytest.approx(0.002)
+            assert strat._get_lot(2, price) != pytest.approx(0.0011)
+            assert strat._get_lot(2, price) != pytest.approx(0.012)
+
+            strat._last_ticker_price = price
+            shared.update_state(cmd_apply_strategy=json.dumps({"first_entry_usdt": 250.0}))
+            await strat._handle_commands()
+            assert strat.first_entry_usdt == pytest.approx(250.0)
+            assert strat._get_lot(2, price) == pytest.approx(_step_qty(250.0, price, 1.2))
+
+            await strat._execute_basket_close("tp", restart=True)
+            await _wait_for(lambda: any(c["trade"] == "open" for c in rest.calls))
+            opened = [c for c in rest.calls if c["trade"] == "open" and c["type"] == "market"]
+            assert opened
+            got = opened[-1]["qty"]
+            assert got == pytest.approx(_step_qty(250.0, price))
+            assert got == pytest.approx(0.0042)
+            assert got != pytest.approx(0.01)
+            assert got != pytest.approx(0.0009)
+            assert got != pytest.approx(_step_qty(100.0, price))
         finally:
             strat.is_active = False
             task.cancel()

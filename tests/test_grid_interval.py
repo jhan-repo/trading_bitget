@@ -16,7 +16,7 @@ from strategies.strategy_01_grid_martingale.grid_interval import (
     price_pct,
 )
 from strategies.strategy_01_grid_martingale.grid_martingale import GridMartingaleStrategy
-from tests.test_strategy_live_flow import FakeRest, SYMBOL, _config, _wait_for
+from tests.test_strategy_live_flow import FakeRest, SYMBOL, _config, _wait_for, reset_shared
 from strategies.strategy_01_grid_martingale import grid_martingale as gm
 from ui import state as shared
 
@@ -24,7 +24,7 @@ from ui import state as shared
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(gm, "_SYNC_QUIET_SEC", 0.05)
-    shared._state = shared.SharedState()
+    reset_shared()
     return tmp_path
 
 
