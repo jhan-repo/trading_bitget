@@ -24,14 +24,14 @@ from strategies.strategy_01_grid_martingale.resting_add import (
     plan_resting_add,
     price_through,
 )
-from tests.test_strategy_live_flow import FakeRest, _config, _wait_for
+from tests.test_strategy_live_flow import FakeRest, _config, _wait_for, reset_shared
 from ui import state as shared
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(gm, "_SYNC_QUIET_SEC", 0.05)
     monkeypatch.setattr(gm, "_SYNC_INTERVAL_SEC", 10_000.0)
-    shared._state = shared.SharedState()
+    reset_shared()
     return tmp_path
 
 
@@ -119,6 +119,7 @@ def test_three_closes_under_break_do_not_open_short_until_one_interval(env) -> N
         cfg["direction_tf"] = "5m"
         cfg["investment_usdt"] = 100.0
         cfg["grid"]["initial_lot"] = QTY
+        cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["taker_fee_rate"] = 0.0006
@@ -128,7 +129,10 @@ def test_three_closes_under_break_do_not_open_short_until_one_interval(env) -> N
         task = asyncio.create_task(strat.start())
         try:
             await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
-            shared.update_state(cmd_start_long=True, bid_price=ENTRY - 0.1, ask_price=ENTRY + 0.1)
+            shared.update_state(
+                cmd_start_long=True, last_price=ENTRY,
+                bid_price=ENTRY - 0.1, ask_price=ENTRY + 0.1,
+            )
             await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
             opened = strat._opened_ms["long"]
             assert opened > 0
@@ -280,6 +284,7 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
         cfg["direction_tf"] = "5m"
         cfg["investment_usdt"] = 500.0
         cfg["grid"]["initial_lot"] = QTY
+        cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["adverse_martingale"] = False
@@ -290,6 +295,7 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
         task = asyncio.create_task(strat.start())
         try:
             await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(last_price=ENTRY)
             if side == "long":
                 shared.update_state(cmd_start_long=True)
             else:
@@ -348,7 +354,7 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
 
     async def both() -> None:
         await _one("long")
-        shared._state = shared.SharedState()
+        reset_shared(ENTRY)
         await _one("short")
 
     asyncio.run(both())
@@ -362,12 +368,13 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
         cfg["leverage"] = 10
         cfg["investment_usdt"] = 500.0
         cfg["grid"]["initial_lot"] = QTY
+        cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["adverse_martingale"] = False
         cfg["grid"]["chase_adds"] = True
         cfg["grid"]["profit_trail"] = False
-        shared._state = shared.SharedState()
+        reset_shared(ENTRY)
         monkeypatch.setattr(resting_add, "limit_can_rest", lambda *a, **k: True)
         strat = GridMartingaleStrategy(cfg)
         task = asyncio.create_task(strat.start())

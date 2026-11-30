@@ -92,9 +92,10 @@ class GridMartingaleStrategy(BaseStrategy):
         # 그리드 파라미터
         self.initial_lot: float = g.get("initial_lot") or defaults["initial_lot"]
         self.lot_multiplier: float = g.get("lot_multiplier", defaults["lot_multiplier"])
-        # 첫 진입 금액(USDT, 명목가치). >0 이면 진입 시점 가격으로 수량을 계산해 initial_lot 을 대체한다.
+        # 첫 진입 금액(USDT, 명목가치). 첫 진입·자동 재진입·마틴게일 수량은 이 값 ÷ 그 시점 가격.
+        # 0 이하면 주문하지 않는다 (initial_lot 으로 대체하지 않음).
         self.first_entry_usdt: float = float(g.get("first_entry_usdt") or 0.0)
-        self._lot_base: float = 0.0     # 첫 진입 cost ÷ 현재가 (단위 반올림 전 수량)
+        self._lot_base: float = 0.0     # 첫 진입 cost ÷ 가격 (단위 반올림 전 수량)
         self.base_interval: float = g.get("base_interval", defaults["base_interval"])
         # 이긴 쪽 추격·비중 이동 반복. 그리드(불리한 쪽) 간격과 따로 저장한다.
         self.winner_add_interval: float = float(
@@ -296,8 +297,8 @@ class GridMartingaleStrategy(BaseStrategy):
             qty_step=self._qty_step(),
             auto_reentry=True,
         )
-        first = (f"first={self.first_entry_usdt}USDT" if self.first_entry_usdt > 0
-                 else f"lot={self.initial_lot}")
+        first = (f"first={self.first_entry_usdt:g}USDT" if self.first_entry_usdt > 0
+                 else "첫 진입 금액 없음 — 진입하지 않음")
         async_logger.info(
             f"[{self.symbol}] 전략 준비 (실주문) leverage={self.leverage}x "
             f"{first} x{self.lot_multiplier} interval={self.base_interval*100:.1f}% "
@@ -425,10 +426,13 @@ class GridMartingaleStrategy(BaseStrategy):
             self._tracker.long_qty if self.initial_direction == "long"
             else self._tracker.short_qty
         )
-        if primary_qty > 0:
-            self._lot_base = primary_qty
-            if float(self.initial_lot or 0) <= 0:
-                self.initial_lot = primary_qty
+        if primary_qty > 0 and self.first_entry_usdt > 0:
+            # 남은 수량을 다음 랏의 기준으로 삼지 않는다. 금액 ÷ 가격을 유지한다.
+            px = self._entry_price()
+            if px > 0:
+                self._lot_base = self.first_entry_usdt / px
+        elif primary_qty > 0 and float(self.initial_lot or 0) <= 0:
+            self.initial_lot = primary_qty
         self._awaiting_entry = False
         await self._ensure_basket()
         shared.update_state(
@@ -544,8 +548,7 @@ class GridMartingaleStrategy(BaseStrategy):
                 shared.update_state(cmd_start_long=False, cmd_start_short=False)
                 return
             if amount > 0:
-                self.first_entry_usdt = amount
-                shared.update_state(first_entry_usdt=amount)
+                self._remember_entry_cost(amount)
             await self._begin_entry(direction)
 
     def _use_leverage(self, leverage: int) -> None:
@@ -671,9 +674,32 @@ class GridMartingaleStrategy(BaseStrategy):
         except Exception:
             return 0.0
 
+    def _entry_price(self) -> float:
+        """진입 수량을 나눌 가격. 마지막 틱이 있으면 그 값, 없으면 공유 상태의 현재가."""
+        return float(self._last_ticker_price or 0.0) or float(shared.get_state().last_price or 0.0)
+
+    def _remember_entry_cost(self, amount: float) -> None:
+        """지금 매매 페이지에 있는 USDT 금액을 다음 진입·추가의 기준으로 둔다.
+
+        이전에 체결된 코인 수량은 기억하지 않는다. 가격이 있으면 cost ÷ 가격으로
+        마틴게일 기준 수량만 다시 잡는다.
+        """
+        try:
+            self.first_entry_usdt = float(amount or 0.0)
+        except (TypeError, ValueError):
+            self.first_entry_usdt = 0.0
+        if self.first_entry_usdt < 0:
+            self.first_entry_usdt = 0.0
+        shared.update_state(first_entry_usdt=self.first_entry_usdt)
+        px = self._entry_price()
+        if self.first_entry_usdt > 0 and px > 0:
+            self._lot_base = self.first_entry_usdt / px
+        else:
+            self._lot_base = 0.0
+
     def _lot_from_usdt(self, usdt: float) -> float:
         """첫 진입 금액(USDT 명목가치) → 현재가 기준 주문 수량. 실패하면 0 을 돌려주고 오류를 남긴다."""
-        price = self._last_ticker_price or shared.get_state().last_price or 0.0
+        price = self._entry_price()
         if price <= 0:
             msg = f"[{self.symbol}] 현재가를 아직 받지 못해 첫 진입 수량을 계산할 수 없습니다"
             async_logger.error(msg, "Strategy01")
@@ -744,16 +770,21 @@ class GridMartingaleStrategy(BaseStrategy):
             async_logger.warning(msg, "Strategy01")
             shared.set_error(msg)
             return False
-        if self.first_entry_usdt > 0:
-            lot = self._lot_from_usdt(self.first_entry_usdt)
-            if lot <= 0:
-                return False
-            self.initial_lot = lot
-        if not self.initial_lot or float(self.initial_lot) <= 0:
-            msg = f"[{self.symbol}] 최초 진입 랏(initial_lot)이 설정되지 않아 진입하지 못했습니다"
+        amount = float(self.first_entry_usdt or 0.0)
+        if amount <= 0:
+            msg = (
+                f"[{self.symbol}] 첫 진입 금액(USDT)이 없어 진입하지 않았습니다. "
+                "매매 페이지의 '첫 진입 금액 (cost, USDT)'을 1 USDT 이상으로 저장하면 "
+                "그 금액 ÷ 진입 시점 가격으로 수량을 넣습니다. "
+                "코인 수량(initial_lot)으로 대신 주문하지 않습니다."
+            )
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
             return False
+        lot = self._lot_from_usdt(amount)
+        if lot <= 0:
+            return False
+        self.initial_lot = lot
 
         order = await self._safe_open(side, float(self.initial_lot), None, False)
         if order is None:
@@ -1308,17 +1339,26 @@ class GridMartingaleStrategy(BaseStrategy):
         return self.base_interval * (self.expand_ratio ** excess)
 
     def _get_lot(self, entry_no: int, price: float = 0.0) -> float:
-        """N회차 마틴게일 랏 계산.
+        """N회차 마틴게일 랏.
 
-        첫 진입 금액(cost, USDT)을 지정했으면 N회차 cost = 첫 금액 × 배수^(N-1) 로 보고,
-        그 회차의 진입 가격으로 수량을 환산한다 (가격 정보가 없으면 첫 진입 수량 기준).
+        N회차 cost = 첫 진입 금액(USDT) × 배수^(N-1). 그 회차 가격으로 수량을 나눈다.
+        가격이 없으면 첫 금액 ÷ 당시 가격(반올림 전)을 기준으로 키운다.
+        금액이 없으면 0 을 반환하고 initial_lot 으로 대체하지 않는다.
         """
-        if self.first_entry_usdt > 0 and (price > 0 or self._lot_base > 0):
-            mult_n = self.lot_multiplier ** (entry_no - 1)
-            raw = (self.first_entry_usdt * mult_n / price) if price > 0 else self._lot_base * mult_n
-            step = self._qty_step()
-            return round(max(1, round(raw / step)) * step, 10) if step > 0 else raw
-        return self.initial_lot * (self.lot_multiplier ** (entry_no - 1))
+        if float(self.first_entry_usdt or 0.0) <= 0:
+            return 0.0
+        mult_n = self.lot_multiplier ** (entry_no - 1)
+        px = float(price or 0.0)
+        if px > 0:
+            raw = self.first_entry_usdt * mult_n / px
+        elif self._lot_base > 0:
+            raw = self._lot_base * mult_n
+        else:
+            return 0.0
+        step = self._qty_step()
+        if step > 0:
+            return round(max(1, round(raw / step)) * step, 10)
+        return raw
 
     def _maker_price(self, side: str, price: float, grid_price: Optional[float]) -> Optional[float]:
         """post_only 가 거절되지 않는 지정가. 호가를 가로지르지 않도록 최우선 호가 안쪽으로 둔다."""
@@ -1719,13 +1759,19 @@ class GridMartingaleStrategy(BaseStrategy):
                 n = max(1, self._entries(winner) + 1)
                 if enabled and self._entries(winner) < self.max_entries:
                     lot = self._get_lot(n, price)
-                    async_logger.info(
-                        f"[{self.symbol}] 비중 이동 — {winner} 시장가 추가 lot={lot} "
-                        f"(조건가 {self._scale_level:.4f}, 현재 {price:.4f}, 테이커·슬리피지)",
-                        "Strategy01",
-                    )
-                    order = await self._safe_open(winner, lot, None, False)
-                    await self._commit(order)
+                    if lot <= 0:
+                        async_logger.error(
+                            f"[{self.symbol}] 첫 진입 금액이 없어 {winner} 추가를 건너뜁니다",
+                            "Strategy01",
+                        )
+                    else:
+                        async_logger.info(
+                            f"[{self.symbol}] 비중 이동 — {winner} 시장가 추가 lot={lot} "
+                            f"(조건가 {self._scale_level:.4f}, 현재 {price:.4f}, 테이커·슬리피지)",
+                            "Strategy01",
+                        )
+                        order = await self._safe_open(winner, lot, None, False)
+                        await self._commit(order)
             if winner in ("long", "short"):
                 self._leader = winner
             if decision.loser in ("long", "short") and self._qty(decision.loser) <= 1e-12:
@@ -1803,6 +1849,12 @@ class GridMartingaleStrategy(BaseStrategy):
         """선주문 유지·교체, 또는 레벨을 통과했으면 시장가. 같은 방향 미체결은 하나."""
         try:
             if not self.is_active or self._cycling or self._awaiting_entry or not self._order_mgr:
+                return
+            if plan.action in ("place", "replace", "market") and float(plan.qty or 0.0) <= 0:
+                async_logger.error(
+                    f"[{self.symbol}] 첫 진입 금액이 없어 {side} 추가 주문을 넣지 않습니다",
+                    "Strategy01",
+                )
                 return
             filled = False
             if plan.action in ("cancel", "replace", "market") and self._pending.get(side):
@@ -1977,7 +2029,7 @@ class GridMartingaleStrategy(BaseStrategy):
             data = json.loads(raw) if isinstance(raw, str) else dict(raw)
         except Exception as exc:
             async_logger.warning(f"전략 값 반영 실패: {exc}", "Strategy01")
-            return
+            return False
         knobs = parse_knobs(data)
         if not knobs:
             return False
@@ -2000,6 +2052,12 @@ class GridMartingaleStrategy(BaseStrategy):
         if "lot_multiplier" in knobs:
             self.lot_multiplier = knobs["lot_multiplier"]
             grid_changed = True
+        size_changed = False
+        if "first_entry_usdt" in knobs:
+            new_amt = float(knobs["first_entry_usdt"])
+            if abs(new_amt - float(self.first_entry_usdt or 0.0)) > 1e-9:
+                self._remember_entry_cost(new_amt)
+                size_changed = True
         if "max_entries_per_side" in knobs:
             self.max_entries = int(knobs["max_entries_per_side"])
             grid_changed = True
@@ -2047,7 +2105,7 @@ class GridMartingaleStrategy(BaseStrategy):
             if key in knobs:
                 setattr(self, key, bool(knobs[key]))
         async_logger.info(f"[{self.symbol}] 매매 페이지 전략 값 반영 — 다음 틱부터", "Strategy01")
-        return grid_changed
+        return bool(grid_changed or size_changed)
 
     async def _rearm_adds(self) -> None:
         """간격을 바꾼 뒤 평균가로 그리드를 다시 걸고, 걸려 있던 추가 지정가를 새 가격으로 바꾼다."""

@@ -91,7 +91,7 @@ def _save_trading(symbol: str, instrument: str, leverage: int,
         for key in (
             "base_interval", "winner_add_interval", "lot_multiplier",
             "max_entries_per_side", "expand_interval", "expand_start", "expand_ratio",
-            "basket_tp", "basket_sl",
+            "basket_tp", "basket_sl", "first_entry_usdt",
         ):
             if key in strategy:
                 grid[key] = strategy[key]
@@ -131,7 +131,29 @@ def _strategy_from_state() -> dict:
         "confirm_bars": int(st.session_state.get("trade_confirm_bars") or 3),
         "partial_close_ratio": float(st.session_state.get("trade_partial_pct") or 50.0) / 100.0,
         "max_loss_pct": float(st.session_state.get("trade_max_loss_pct") or 30.0) / 100.0,
+        "first_entry_usdt": float(st.session_state.get("first_entry_usdt_input") or 0.0),
     }
+
+
+def _sync_first_entry_amount(amount: float) -> None:
+    """칸에 있는 USDT 를 프로필 설정과, 돌고 있으면 엔진에도 남긴다.
+
+    시작 버튼을 다시 누르지 않아도 재시작·다음 재진입이 이 금액을 쓴다.
+    """
+    import json
+
+    amount = float(amount or 0.0)
+    if amount <= 0:
+        return
+    cfg = inst.load_settings(PROFILE)
+    saved = float((cfg.get("grid") or {}).get("first_entry_usdt") or 0.0)
+    if abs(saved - amount) >= 0.001:
+        inst.persist_first_entry_usdt(amount, PROFILE)
+    s = get_state()
+    engine_amt = float(getattr(s, "first_entry_usdt", 0.0) or 0.0)
+    if not bool(getattr(s, "is_running", False)) or abs(engine_amt - amount) < 0.001:
+        return
+    update_state(cmd_apply_strategy=json.dumps({"first_entry_usdt": amount}))
 
 
 def _push_strategy(strategy: dict) -> None:
@@ -265,9 +287,12 @@ _amount = st.number_input(
     "첫 진입 금액 (cost, USDT)",
     min_value=1.0, value=_default_usdt, step=10.0, format="%.2f",
     key="first_entry_usdt_input",
-    help="수량이 아니라 USDT 명목가치입니다. 필요 증거금 = 이 금액 ÷ 레버리지. "
-         "추가 진입은 설정 → 그리드·마틴게일의 랏 배수만큼 커집니다.",
+    help="수량이 아니라 USDT 명목가치입니다. 첫 진입과 청산 후 자동 재진입이 "
+         "이 금액 ÷ 그 시점 가격으로 수량을 계산합니다. 프로필 설정에 저장되어 "
+         "엔진을 다시 시작해도 유지됩니다. 추가 진입은 이 금액 × 랏 배수입니다. "
+         "필요 증거금 = 이 금액 ÷ 레버리지.",
 )
+_sync_first_entry_amount(float(_amount))
 
 st.subheader("추가 진입 간격 (그리드 간격)")
 st.caption(
