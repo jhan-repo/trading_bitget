@@ -20,8 +20,26 @@ from strategies.strategy_01_grid_martingale.config_defaults import get_defaults
 from strategies.strategy_01_grid_martingale.even_break import (
     even_break_price,
     lock_ratio_for_move,
+    net_if_close,
     ratchet_stop,
     trail_armed,
+)
+from strategies.strategy_01_grid_martingale.hedge_cycle import (
+    CycleView,
+    Decision,
+    adverse_allowed,
+    chase_allowed,
+    chase_price,
+    decide,
+    investment_loss_pct,
+    lock_label,
+    parse_knobs,
+    price_distance,
+)
+from strategies.strategy_01_grid_martingale.resting_add import (
+    RestPlan,
+    plan_resting_add,
+    price_through,
 )
 from core.exchange.bitget_ws_trade import OrderOutcomeUnknown
 from core.exchange.order_norm import has_fill, is_bot_order, is_terminal
@@ -72,6 +90,10 @@ class GridMartingaleStrategy(BaseStrategy):
         self.first_entry_usdt: float = float(g.get("first_entry_usdt") or 0.0)
         self._lot_base: float = 0.0     # 첫 진입 cost ÷ 현재가 (단위 반올림 전 수량)
         self.base_interval: float = g.get("base_interval", defaults["base_interval"])
+        # 이긴 쪽 추격·비중 이동 반복. 그리드(불리한 쪽) 간격과 따로 저장한다.
+        self.winner_add_interval: float = float(
+            g.get("winner_add_interval", defaults.get("winner_add_interval", 0.06)) or 0.06
+        )
         self.basket_tp: float = g.get("basket_tp", defaults["basket_tp"])
         self.max_entries: int = g.get("max_entries_per_side", defaults["max_entries_per_side"])
         self.expand_interval: bool = g.get("expand_interval", defaults["expand_interval"])
@@ -96,6 +118,14 @@ class GridMartingaleStrategy(BaseStrategy):
         self.trail_activate_pct: float = float(
             g.get("trail_activate_pct", defaults["trail_activate_pct"])
         )
+        self.chase_adds: bool = bool(g.get("chase_adds", defaults["chase_adds"]))
+        self.adverse_martingale: bool = bool(
+            g.get("adverse_martingale", defaults["adverse_martingale"])
+        )
+        # True 이면 예전처럼 따라가는 스탑이 반대 진입·비중 이동을 막는다. 기본은 끄다.
+        self.trail_blocks_reverse: bool = bool(
+            g.get("trail_blocks_reverse", defaults["trail_blocks_reverse"])
+        )
         self.taker_fee_rate: float = float(
             g.get("taker_fee_rate", defaults["taker_fee_rate"])
         )
@@ -108,6 +138,19 @@ class GridMartingaleStrategy(BaseStrategy):
         self._prev_bar_close: float = 0.0
         self._funding_ts: int = 0
         self._seen_order_ids: set[str] = set()
+        self._leader: str = ""
+        self._under_bars = {"long": 0, "short": 0}
+        self._scale_level: float = 0.0
+        self._scale_winner: str = ""
+        self._trail_hit = {"long": False, "short": False}
+        self._trail_consumed = {"long": 0.0, "short": 0.0}
+        self._lock_ratio = {"long": 0.0, "short": 0.0}
+        self._chase_anchor = {"long": 0.0, "short": 0.0}
+        self._resting = {
+            "long": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
+            "short": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
+        }
+        self._pending_kind = {"long": "", "short": ""}
         self._reset_trail_book()
 
         # 추세 판단 파라미터
@@ -167,6 +210,18 @@ class GridMartingaleStrategy(BaseStrategy):
             self._short_funding = 0.0
             self._short_peak = 0.0
             self._short_stop = 0.0
+        self._trail_hit[side] = False
+        self._trail_consumed[side] = 0.0
+        self._lock_ratio[side] = 0.0
+        self._chase_anchor[side] = 0.0
+        self._under_bars[side] = 0
+        self._pending_kind[side] = ""
+        self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
+
+    def _clear_shift(self) -> None:
+        self._under_bars = {"long": 0, "short": 0}
+        self._scale_level = 0.0
+        self._scale_winner = ""
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -334,6 +389,7 @@ class GridMartingaleStrategy(BaseStrategy):
             return
         sides = [p["side"] for p in positions if p.get("side") in ("long", "short")]
         self.initial_direction = "long" if "long" in sides else "short"
+        self._leader = self.initial_direction
         primary_qty = (
             self._tracker.long_qty if self.initial_direction == "long"
             else self._tracker.short_qty
@@ -384,6 +440,12 @@ class GridMartingaleStrategy(BaseStrategy):
             shared.update_state(cmd_resume=False, is_paused=False)
             if self._risk:
                 self._risk.resume()
+
+        knobs = str(getattr(st, "cmd_apply_strategy", "") or "")
+        if knobs:
+            shared.update_state(cmd_apply_strategy="")
+            if self._apply_knobs(knobs):
+                await self._rearm_adds()
 
         reentry_cmd = shared.normalize_on_off(getattr(st, "cmd_auto_reentry", ""))
         if reentry_cmd:
@@ -658,6 +720,7 @@ class GridMartingaleStrategy(BaseStrategy):
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
             return False
+        self._leader = side
         async_logger.info(
             f"[{self.symbol}] 최초 진입 방향={side} lot={self.initial_lot} "
             f"체결가={order.get('avg_price')} 수수료={order.get('fee')}",
@@ -777,6 +840,11 @@ class GridMartingaleStrategy(BaseStrategy):
                 self._long_open_fee += fee
             elif hold_side == "short":
                 self._short_open_fee += fee
+        if trade_side == "open" and hold_side in ("long", "short") and price > 0:
+            if self._pending_kind.get(hold_side) == "chase":
+                self._chase_anchor[hold_side] = price
+            self._pending_kind[hold_side] = ""
+            self._resting[hold_side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": "filled"}
 
         if self._basket and trade_side == "open":
             self._basket.record_fill(hold_side, 0.0, fee, is_maker)
@@ -847,45 +915,17 @@ class GridMartingaleStrategy(BaseStrategy):
         self._accrue_funding(price, ts)
         pnl_data = self._tracker.calculate_pnl(price) if price > 0 else {"basket_pnl": 0.0, "margin_loss_pct": 0.0}
         basket_pnl = pnl_data["basket_pnl"]
-        margin_loss = pnl_data["margin_loss_pct"]
 
         if self._cycling:
             return
 
-        # 변동성 중지 체크
+        # 변동성 중지는 신규 진입만 막는다. 손절·스탑은 틱에서 계속 본다.
         if self._risk and self._risk.check_volatility(price):
             self._risk.pause("급등락 감지")
             shared.update_state(is_paused=True)
-            return
-
-        # 익절 체크
-        if self._basket and self._basket.should_take_profit(basket_pnl):
-            await self._execute_basket_close("tp", restart=True)
-            return
-
-        # 바스켓 손절 (0이면 비활성). 격리 마진 한도와 별개로 합산 손실을 자른다.
-        if self._basket and self._basket.should_stop_loss(basket_pnl):
-            await self._execute_basket_close("sl")
-            return
-
-        # 격리 마진 손실 한도 체크
-        if self._risk and self._risk.check_max_loss(margin_loss):
-            await self._execute_basket_close("sl")
-            return
-
-        # 25% 경고
-        if self._risk and self._risk.should_warn_loss(margin_loss) and not self._warn_sent:
-            self._warn_sent = True
-            from notifier import telegram_notifier
-            telegram_notifier.notify_warning(
-                f"[{self.symbol}] ⚠️ 마진 손실률 {margin_loss*100:.1f}% 도달 (한도 "
-                f"{self._risk.max_loss_pct*100:.0f}%)"
-            )
 
         await self._advance_trail_stops(price)
-
-        # 추가 진입: 내부에 지정한 그리드 가격을 매 틱(200ms) 감시한다. (봉 마감을 기다리지 않음)
-        self._watch_grid(price)
+        await self._on_price(price, basket_pnl)
 
     async def on_kline(self, interval: str, candles: List[Dict]) -> None:
         if not self.is_active or not candles or self._awaiting_entry:
@@ -902,18 +942,22 @@ class GridMartingaleStrategy(BaseStrategy):
             if close > 0:
                 self._bar_close = close
 
-        if interval != self.direction_tf:
+        if interval != self.direction_tf or not self._trend_detector:
             return
-        if self._trend_detector:
-            self._trend_detector.add_candle(last)
-
-        # 순노출 업데이트 (롱 마진 - 숏 마진)
+        # 방향봉은 체제(눌림 vs 전환)만 갱신한다. 주문은 틱에서 미리 계산한 가격에 닿을 때 나간다.
+        if not self._trend_detector.add_candle(last):
+            return
+        close = float(last.get("close") or 0)
+        if close > 0:
+            self._update_under_bars(close)
         st = shared.get_state()
-        net_exposure = st.long_margin - st.short_margin
-        if self._trend_detector:
-            self._trend_detector.update_exposure(net_exposure)
-            stage = self._trend_detector.detect()
-            await self._handle_trend_stage(stage)
+        self._trend_detector.update_exposure(st.long_margin - st.short_margin)
+        stage = self._trend_detector.detect()
+        async_logger.info(
+            f"[{self.symbol}] 방향봉 {interval} stage={stage.name} "
+            f"trend={self._trend_detector.trend.value} close={close}",
+            "Strategy01",
+        )
 
     def _accrue_funding(self, price: float, ts: int) -> None:
         if not self._tracker or price <= 0 or self.funding_interval_ms <= 0:
@@ -988,10 +1032,12 @@ class GridMartingaleStrategy(BaseStrategy):
             open_fee = self._short_open_fee
             funding = self._short_funding
         if qty <= 0 or avg <= 0 or peak <= 0:
+            self._trail_hit[side] = False
             return
         move_pct = abs(peak - avg) / avg
         # 진입 직후 수수료 수준의 작은 등락으로 바로 청산되지 않도록, 충분히 움직인 뒤에만 가동
         if not trail_armed(move_pct, self.trail_activate_pct, stored):
+            self._trail_hit[side] = False
             return
         ratio = lock_ratio_for_move(
             move_pct, self.trail_large_profit_pct,
@@ -1005,18 +1051,22 @@ class GridMartingaleStrategy(BaseStrategy):
             self._long_stop = stop
         else:
             self._short_stop = stop
+        self._lock_ratio[side] = ratio
+        consumed = self._trail_consumed.get(side, 0.0)
+        # 같은 스탑으로 늦은 쪽을 이미 닫았으면, 고점이 더 가기 전에는 앞선 쪽을 닫지 않는다.
+        self._trail_hit[side] = bool(hit) and not (consumed > 0 and abs(stop - consumed) <= max(avg * 1e-8, 1e-8))
         if stop > 0 and abs(stop - stored) > max(avg * 1e-8, 1e-8):
             async_logger.info(
                 f"[{self.symbol}] {side} 스탑 {stop:.4f} "
                 f"(평균 {avg:.4f}, 고점 {peak:.4f}, 잠금 {ratio*100:.2f}%, 본전 {eb:.4f})",
                 "Strategy01",
             )
-        if hit:
+        if hit and self._trail_hit[side]:
             async_logger.info(
-                f"[{self.symbol}] {side} 스탑 체결 가격={price:.4f} 스탑={stop:.4f}",
+                f"[{self.symbol}] {side} 스탑 도달 가격={price:.4f} 스탑={stop:.4f} "
+                f"(청산은 이 틱의 비중 판단에서)",
                 "Strategy01",
             )
-            await self._close_side(side, qty, price)
 
     async def _force_close_side(self, side: str) -> None:
         """대시보드 강제청산 — 해당 방향 미체결 취소 후 전량 시장가 청산.
@@ -1061,9 +1111,14 @@ class GridMartingaleStrategy(BaseStrategy):
         """한 방향을 시장가로 청산한다 (거래소 체결값으로 정산)."""
         if not self._tracker or not self._order_mgr:
             return
+        before = self._tracker.long_qty if side == "long" else self._tracker.short_qty
+        # 청산 중에 걸려 있던 추가 지정가가 체결되면 수량이 다시 늘어난다.
+        await self._cancel_resting(side)
         held = self._tracker.long_qty if side == "long" else self._tracker.short_qty
         if held <= 0 or qty <= 0:
             return
+        if before > 0 and qty >= before * 0.99:
+            qty = held
         close_qty = min(held, qty)
         if held - close_qty <= max(held * 1e-6, 1e-8):
             close_qty = held
@@ -1173,12 +1228,152 @@ class GridMartingaleStrategy(BaseStrategy):
         if abs(getattr(shared.get_state(), key, 0.0) - level) > 1e-9:
             shared.update_state(**{key: level})
 
-    def _watch_grid(self, price: float) -> None:
-        """내부에 지정한 추가 진입 가격을 틱마다 감시한다. 거래소에는 미체결 주문을 올려 두지 않는다.
+    def _qty(self, side: str) -> float:
+        if not self._tracker:
+            return 0.0
+        return self._tracker.long_qty if side == "long" else self._tracker.short_qty
 
-        가격이 불리한 방향으로 그리드 가격에 닿는 순간 백그라운드로 진입 주문을 낸다.
-        틱 처리(스탑·익절 감시)는 주문 응답을 기다리지 않는다.
-        """
+    def _avg(self, side: str) -> float:
+        if not self._tracker:
+            return 0.0
+        return self._tracker.long_avg_price if side == "long" else self._tracker.short_avg_price
+
+    def _entries(self, side: str) -> int:
+        if not self._tracker:
+            return 0
+        return self._tracker.long_entries if side == "long" else self._tracker.short_entries
+
+    def _stop_of(self, side: str) -> float:
+        if side == "long":
+            return self._long_stop
+        if side == "short":
+            return self._short_stop
+        return 0.0
+
+    def _even_break_of(self, side: str) -> float:
+        if not self._tracker or side not in ("long", "short"):
+            return 0.0
+        qty = self._qty(side)
+        avg = self._avg(side)
+        if side == "long":
+            fee, funding = self._long_open_fee, self._long_funding
+        else:
+            fee, funding = self._short_open_fee, self._short_funding
+        return even_break_price(side, avg, qty, fee, funding, self.taker_fee_rate)
+
+    def _net_of(self, side: str, price: float) -> float:
+        if side == "long":
+            fee, funding = self._long_open_fee, self._long_funding
+        else:
+            fee, funding = self._short_open_fee, self._short_funding
+        return net_if_close(
+            side, price, self._avg(side), self._qty(side), fee, funding, self.taker_fee_rate,
+        )
+
+    def _est_margin(self, side: str, price: float) -> float:
+        qty = self._qty(side)
+        px = price if price > 0 else self._avg(side)
+        if qty <= 0 or px <= 0:
+            return 0.0
+        return qty * px / max(self.leverage, 1)
+
+    def _combined_pnl(self, unrealized: float, price: float) -> float:
+        """실현(수수료 차감) + 미실현 − 남은 청산 수수료 − 아직 안 정산한 펀딩."""
+        realized = self._basket.net_pnl if self._basket else 0.0
+        funding = self._long_funding + self._short_funding
+        close_fee = 0.0
+        if price > 0 and self.taker_fee_rate > 0:
+            close_fee = (self._qty("long") + self._qty("short")) * price * self.taker_fee_rate
+        return realized + unrealized - funding - close_fee
+
+    def _next_add_margin(self, price: float) -> float:
+        side = self._scale_winner or self._leader or "long"
+        n = self._entries(side) + 1
+        if n < 1:
+            n = 1
+        lot = self._get_lot(n, price)
+        if lot <= 0 or price <= 0:
+            return 0.0
+        return lot * price / max(self.leverage, 1)
+
+    def _view(self, price: float, combined: float, scale_hit: bool) -> CycleView:
+        st = shared.get_state()
+        det = self._trend_detector
+        return CycleView(
+            price=price,
+            long_qty=self._qty("long"),
+            short_qty=self._qty("short"),
+            long_entries=self._entries("long"),
+            short_entries=self._entries("short"),
+            long_margin=self._est_margin("long", price),
+            short_margin=self._est_margin("short", price),
+            long_net=self._net_of("long", price),
+            short_net=self._net_of("short", price),
+            under_long=self._under_bars["long"],
+            under_short=self._under_bars["short"],
+            confirm_bars=self.confirm_bars,
+            stage=det.stage_name if det else "none",
+            trend=det.trend.value if det else "neutral",
+            partial_close_ratio=self.partial_close_ratio,
+            max_entries=self.max_entries,
+            chase_adds=self.chase_adds,
+            adverse_martingale=self.adverse_martingale,
+            trail_blocks_reverse=self.trail_blocks_reverse,
+            long_trail_hit=self._trail_hit["long"],
+            short_trail_hit=self._trail_hit["short"],
+            long_trail_consumed=False,
+            short_trail_consumed=False,
+            long_chase_hit=False,
+            short_chase_hit=False,
+            long_adverse_hit=False,
+            short_adverse_hit=False,
+            combined_pnl=combined,
+            investment=self.investment,
+            basket_sl=self.basket_sl,
+            basket_tp=self.basket_tp,
+            max_loss_pct=self._risk.max_loss_pct if self._risk else 0.30,
+            winner_add_margin=self._next_add_margin(price),
+            paused=bool(st.is_paused),
+            use_long=self.use_long,
+            use_short=self.use_short,
+            scale_hit=scale_hit,
+            reversal_blocked=bool(self._risk and self._risk.check_reversal_limit()),
+        )
+
+    def _scale_price_hit(self, price: float) -> bool:
+        level = self._scale_level
+        winner = self._scale_winner
+        if level <= 0 or winner not in ("long", "short") or price <= 0:
+            return False
+        if winner == "long":
+            return price >= level
+        return price <= level
+
+    def _advance_scale_arm(self, winner: str, price: float) -> None:
+        """한 틱에 한 스텝만. 다음은 이긴 방향으로 그리드 한 칸."""
+        if winner not in ("long", "short") or price <= 0:
+            return
+        dist = price_distance(self.winner_add_interval, self.leverage)
+        self._scale_winner = winner
+        if dist <= 0:
+            self._scale_level = 0.0
+            return
+        self._scale_level = price * (1.0 + dist) if winner == "long" else price * (1.0 - dist)
+
+    def _update_under_bars(self, close: float) -> None:
+        """방향봉 종가가 본전 밖이면 카운트. 안으로 돌아오면 0. 틱으로는 세지 않는다."""
+        for side in ("long", "short"):
+            if self._qty(side) <= 0 or close <= 0:
+                self._under_bars[side] = 0
+                continue
+            eb = self._even_break_of(side)
+            if eb <= 0:
+                self._under_bars[side] = 0
+                continue
+            under = close < eb if side == "long" else close > eb
+            self._under_bars[side] = self._under_bars[side] + 1 if under else 0
+
+    def _arm_grids(self, price: float) -> None:
         if not self._tracker:
             return
         if self._cycling or self._awaiting_entry:
@@ -1186,11 +1381,8 @@ class GridMartingaleStrategy(BaseStrategy):
                 grid = self._long_grid if side == "long" else self._short_grid
                 if grid:
                     grid.disarm()
-                    self._publish_grid_price(side, 0.0)
+                self._publish_grid_price(side, 0.0)
             return
-
-        now = time.time()
-        paused = shared.get_state().is_paused
         for side in ("long", "short"):
             enabled, qty, avg, entries, grid = self._side_book(side)
             if not grid:
@@ -1202,54 +1394,479 @@ class GridMartingaleStrategy(BaseStrategy):
                 level = 0.0
             self._publish_grid_price(side, level)
 
+    def _chase_level(self, side: str) -> float:
+        anchor = self._chase_anchor.get(side, 0.0)
+        if anchor <= 0:
+            anchor = self._even_break_of(side)
+        if anchor <= 0:
+            return 0.0
+        return chase_price(side, anchor, self.winner_add_interval, self.leverage)
+
+    def _resting_plan(self, side: str, price: float, view: CycleView, shift: bool, winner: str, net_with: bool) -> RestPlan:
+        st = shared.get_state()
+        grid = self._long_grid if side == "long" else self._short_grid
+        level = grid.level if grid else 0.0
+        entries = self._entries(side)
+        next_n = entries + 1 if entries > 0 else (2 if self._qty(side) > 0 else 1)
+        qty = self._get_lot(next_n, price) if level > 0 else 0.0
+        adv_ok = adverse_allowed(view, side, shift) and level > 0 and qty > 0
+        ch_level = self._chase_level(side)
+        ch_qty = self._get_lot(max(1, entries + 1), price) if ch_level > 0 else 0.0
+        ch_ok = chase_allowed(view, side, winner, shift, net_with) and ch_level > 0 and ch_qty > 0
+        resting = self._resting[side]
+        has = bool(self._pending.get(side))
+        return plan_resting_add(
+            adverse_allowed=adv_ok,
+            adverse_level=level,
+            adverse_qty=qty,
+            adverse_through=price_through(side, level, price, st.bid_price, st.ask_price),
+            chase_allowed=ch_ok,
+            chase_level=ch_level,
+            chase_qty=ch_qty,
+            chase_through=price_through(side, ch_level, price, st.bid_price, st.ask_price),
+            has_resting=has,
+            resting_kind=str(resting.get("kind") or ""),
+            resting_price=float(resting.get("price") or 0.0),
+            resting_qty=float(resting.get("qty") or 0.0),
+        )
+
+    async def _on_price(self, price: float, unrealized: float) -> None:
+        """스탑·익절·손절·비중 이동·추가 주문을 이 틱에서 처리한다. 봉 마감을 기다리지 않는다."""
+        if not self._tracker or price <= 0 or self._cycling:
+            return
+        combined = self._combined_pnl(unrealized, price)
+        self._arm_grids(price)
+        pre = self._view(price, combined, scale_hit=False)
+        pre_d = decide(pre)
+        if pre_d.shift_active and pre_d.winner:
+            if self._scale_winner != pre_d.winner or self._scale_level <= 0:
+                self._scale_winner = pre_d.winner
+                self._scale_level = price
+        else:
+            self._scale_level = 0.0
+            self._scale_winner = ""
+        decision = decide(self._view(price, combined, scale_hit=self._scale_price_hit(price)))
+        self._publish_cycle(price, combined, decision)
+
+        loss_pct = investment_loss_pct(combined, self.investment)
+        if self._risk and self._risk.should_warn_loss(loss_pct) and not self._warn_sent:
+            self._warn_sent = True
+            from notifier import telegram_notifier
+            telegram_notifier.notify_warning(
+                f"[{self.symbol}] ⚠️ 투자금 대비 손실 {loss_pct*100:.1f}% "
+                f"(최대 {self._risk.max_loss_pct*100:.0f}%, "
+                f"전환 전 손절 {self.basket_sl*100:.0f}%)"
+            )
+
+        if decision.action == "flatten":
+            restart = decision.flatten_cause == "tp"
+            await self._execute_basket_close("tp" if restart else "sl", restart=restart)
+            return
+        if decision.action == "close_laggard" and decision.loser in ("long", "short"):
+            if decision.winner in ("long", "short"):
+                self._trail_consumed[decision.winner] = self._stop_of(decision.winner)
+            await self._close_side(decision.loser, self._qty(decision.loser), price)
+            return
+        if decision.action == "trail_close" and decision.action_side in ("long", "short"):
+            side = decision.action_side
+            await self._close_side(side, self._qty(side), price)
+            return
+        if decision.action == "scale":
+            await self._execute_scale(decision, price)
+            self._advance_scale_arm(decision.winner, price)
+            self._publish_cycle(price, self._combined_pnl(unrealized, price), decision)
+            return
+        self._sync_resting_from(price, decision)
+
+    async def _execute_scale(self, decision: Decision, price: float) -> None:
+        """진 쪽을 줄이고, 순수량이 넘어가기 전이면 이긴 쪽을 시장가로 늘린다."""
+        self._suppress_auto_cycle = True
+        try:
+            if decision.reduce_loser and decision.loser in ("long", "short"):
+                qty = self._qty(decision.loser)
+                cut = qty * self.partial_close_ratio
+                if cut > 0:
+                    async_logger.info(
+                        f"[{self.symbol}] 비중 이동 — {decision.loser} {cut:.6f} 축소 "
+                        f"(비율 {self.partial_close_ratio:.2f})",
+                        "Strategy01",
+                    )
+                    await self._close_side(decision.loser, cut, price)
+            add = decision.add_winner
+            winner = decision.winner
+            if add and winner in ("long", "short") and self._leader and winner != self._leader and self._risk:
+                self._risk.record_reversal()
+                if self._risk.check_reversal_limit():
+                    async_logger.warning(
+                        f"[{self.symbol}] 하루 방향전환 한도 — 이긴 쪽 추가는 멈추고 진 쪽만 줄입니다",
+                        "Strategy01",
+                    )
+                    add = False
+            if add and winner in ("long", "short"):
+                enabled = self.use_long if winner == "long" else self.use_short
+                n = max(1, self._entries(winner) + 1)
+                if enabled and self._entries(winner) < self.max_entries:
+                    lot = self._get_lot(n, price)
+                    async_logger.info(
+                        f"[{self.symbol}] 비중 이동 — {winner} 시장가 추가 lot={lot} "
+                        f"(조건가 {self._scale_level:.4f}, 현재 {price:.4f}, 테이커·슬리피지)",
+                        "Strategy01",
+                    )
+                    order = await self._safe_open(winner, lot, None, False)
+                    await self._commit(order)
+            if winner in ("long", "short"):
+                self._leader = winner
+            if decision.loser in ("long", "short") and self._qty(decision.loser) <= 1e-12:
+                if self._trend_detector:
+                    self._trend_detector.reset()
+                    self._trend_detector.set_trend(
+                        TrendState.BULLISH if winner == "long" else TrendState.BEARISH
+                    )
+                self._under_bars = {"long": 0, "short": 0}
+        finally:
+            self._suppress_auto_cycle = False
+
+    def _sync_resting_from(self, price: float, decision: Decision) -> None:
+        if not self._tracker or self._cycling or self._awaiting_entry:
+            return
+        unreal = 0.0
+        if self._qty("long") > 0 and self._avg("long") > 0:
+            unreal += (price - self._avg("long")) * self._qty("long")
+        if self._qty("short") > 0 and self._avg("short") > 0:
+            unreal += (self._avg("short") - price) * self._qty("short")
+        view = self._view(price, self._combined_pnl(unreal, price), False)
+        for side in ("long", "short"):
+            plan = self._resting_plan(
+                side, price, view, decision.shift_active, decision.winner, decision.net_with_winner,
+            )
+            self._note_resting_status(side, plan)
+            if plan.action in ("none", "keep"):
+                continue
             if self._grid_busy[side]:
                 continue
-            # 지정가(post_only)가 오래 안 잡히면 취소한다. 가격이 아직 그리드 밖이면 다음 틱에 다시 낸다.
-            if self._pending.get(side):
-                if now - self._pending_at[side] >= _GRID_MAKER_TIMEOUT_SEC:
-                    self._grid_busy[side] = True
-                    self._spawn(self._grid_reconcile(side))
-                continue
-            if level <= 0 or paused or now < self._grid_next_try[side]:
-                continue
-            if self._adds_blocked(side) or not grid.is_hit(price):
+            # 실패한 직후만 짧게 쉰다. 처음 통과한 틱은 기다리지 않는다.
+            if time.time() < self._grid_next_try[side]:
                 continue
             self._grid_busy[side] = True
-            self._spawn(self._grid_entry(side, price))
+            self._spawn(self._apply_add_plan(side, plan, price))
 
-    async def _grid_entry(self, side: str, price: float) -> None:
-        """그리드 가격 도달 → 추가 진입 주문 (post_only 지정가, 호가를 모르면 시장가)."""
+    def _note_resting_status(self, side: str, plan: RestPlan) -> None:
+        cur = self._resting[side]
+        if plan.action == "market":
+            cur["status"] = "시장가 추격"
+        elif plan.action == "cancel":
+            cur["status"] = "취소"
+        elif plan.action == "keep" and self._pending.get(side):
+            cur["status"] = "미체결 지정가"
+        elif plan.action in ("place", "replace"):
+            cur["status"] = "지정가 접수"
+        elif not self._pending.get(side):
+            cur["status"] = ""
+
+    def _sync_resting(self, price: float) -> None:
+        """그리드만 다시 맞출 때. 판단이 없으면 추가 계획만 세운다."""
+        if price <= 0 or not self._tracker:
+            return
+        unreal = 0.0
+        if self._qty("long") > 0 and self._avg("long") > 0:
+            unreal += (price - self._avg("long")) * self._qty("long")
+        if self._qty("short") > 0 and self._avg("short") > 0:
+            unreal += (self._avg("short") - price) * self._qty("short")
+        combined = self._combined_pnl(unreal, price)
+        decision = decide(self._view(price, combined, self._scale_price_hit(price)))
+        self._sync_resting_from(price, decision)
+
+    async def _apply_add_plan(self, side: str, plan: RestPlan, price: float) -> None:
+        """선주문 유지·교체, 또는 레벨을 통과했으면 시장가. 같은 방향 미체결은 하나."""
         try:
-            if (not self._tracker or not self._order_mgr or not self.is_active
-                    or self._cycling or self._awaiting_entry or self._pending.get(side)):
+            if not self.is_active or self._cycling or self._awaiting_entry or not self._order_mgr:
                 return
-            _, _, avg, entries, grid = self._side_book(side)
-            if not grid or avg <= 0 or entries >= self.max_entries:
+            filled = False
+            if plan.action in ("cancel", "replace", "market") and self._pending.get(side):
+                filled = await self._cancel_resting(side)
+            if plan.action == "cancel" or filled:
                 return
-            level = grid.calc_grid_price(avg, self._get_interval_pct(entries + 1))
-            if not grid.is_hit(price, level):
+            if plan.action == "market":
+                async_logger.warning(
+                    f"[{self.symbol}] {side} {plan.kind} 가격 {plan.level:.4f} 을 "
+                    f"현재 {price:.4f} 가 통과 — 지정가를 취소하고 시장가로 체결합니다. "
+                    f"그리드 대비 슬리피지와 테이커 수수료(약 {self.taker_fee_rate*100:.2f}%)가 납니다. "
+                    f"틱 사이에만 닿았다가 사라진 심지는 이 틱의 가격으로만 봅니다.",
+                    "Strategy01",
+                )
+                self._pending_kind[side] = plan.kind
+                order = await self._safe_open(side, plan.qty, None, False)
+                await self._commit(order)
                 return
-            limit = self._maker_price(side, price, level)
-            lot = self._get_lot(entries + 1, limit or price)
-            async_logger.info(
-                f"[{self.symbol}] 그리드 {side} #{entries + 1} 도달 level={level:.4f} "
-                f"price={price} → 추가 진입 lot={lot}",
-                "Strategy01",
-            )
-            order = await self._safe_open(side, lot, limit, limit is not None)
-            await self._commit(order)
+            if plan.action in ("place", "replace"):
+                await self._cancel_extra_resting(side)
+                if self._pending.get(side):
+                    return
+                self._pending_kind[side] = plan.kind
+                async_logger.info(
+                    f"[{self.symbol}] {side} {plan.kind} 선주문 post_only "
+                    f"price={plan.level:.4f} qty={plan.qty}",
+                    "Strategy01",
+                )
+                order = await self._safe_open(side, plan.qty, plan.level, True)
+                await self._commit(order)
+                if self._pending.get(side):
+                    self._resting[side] = {
+                        "price": plan.level, "qty": plan.qty,
+                        "kind": plan.kind, "status": "미체결 지정가",
+                    }
         except Exception as exc:
-            msg = f"[{self.symbol}] 그리드 {side} 진입 오류: {exc}"
+            msg = f"[{self.symbol}] {side} 추가 주문 오류: {exc}"
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
+            self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
         finally:
             self._grid_busy[side] = False
-            self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
+
+    async def _cancel_resting(self, side: str) -> bool:
+        """미체결 추가를 취소한다. 이미 체결됐으면 True (시장가를 또 내지 않는다)."""
+        oid = self._pending.get(side) or ""
+        self._pending[side] = ""
+        self._pending_kind[side] = ""
+        self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
+        if not oid or not self._order_mgr:
+            return False
+        try:
+            await self._order_mgr.cancel(oid)
+        except Exception as exc:
+            async_logger.warning(f"[{self.symbol}] {side} 선주문 취소 실패: {exc}", "Strategy01")
+        try:
+            order = await self._order_mgr.confirm(oid)
+        except Exception as exc:
+            async_logger.warning(f"[{self.symbol}] {side} 선주문 확인 실패: {exc}", "Strategy01")
+            return False
+        if is_terminal(order) and has_fill(order):
+            await self._process_fill(order)
+            return True
+        return False
+
+    async def _cancel_extra_resting(self, side: str) -> None:
+        """같은 방향에 tb_ 미체결이 더 있으면 취소해서 추가가 두 번 나가지 않게 한다."""
+        fn = getattr(self._rest, "fetch_open_orders", None)
+        if not fn or not self._order_mgr:
+            return
+        try:
+            raw = await fn(self.symbol)
+        except Exception as exc:
+            async_logger.warning(f"[{self.symbol}] 미체결 조회 실패: {exc}", "Strategy01")
+            return
+        keep = self._pending.get(side) or ""
+        for order in raw or []:
+            oid = str(order.get("id") or order.get("order_id") or "")
+            coid = str(order.get("clientOrderId") or order.get("client_oid") or "")
+            if coid and not coid.startswith("tb_"):
+                continue
+            if not coid and not oid:
+                continue
+            meta = self._order_mgr._meta.get(oid, ("", ""))
+            hold = meta[0] or str((order.get("info") or {}).get("posSide") or order.get("hold_side") or "")
+            if hold != side or not oid or oid == keep:
+                continue
+            try:
+                await self._order_mgr.cancel(oid)
+            except Exception:
+                pass
+
+    async def _confirm_resting_fills(self) -> None:
+        """WS 를 놓친 선주문 체결을 주기적으로 확정한다."""
+        if not self._order_mgr:
+            return
+        for side in ("long", "short"):
+            oid = self._pending.get(side) or ""
+            if not oid or self._grid_busy[side]:
+                continue
+            try:
+                order = await self._order_mgr.confirm(oid)
+            except Exception:
+                continue
+            if is_terminal(order):
+                if has_fill(order):
+                    await self._process_fill(order)
+                self._pending[side] = ""
+                self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
+
+    def _publish_cycle(self, price: float, combined: float, decision: Decision) -> None:
+        dist = price_distance(self.base_interval, self.leverage)
+        loss_pct = investment_loss_pct(combined, self.investment)
+        long_r = self._resting["long"]
+        short_r = self._resting["short"]
+        shared.update_state(
+            long_even_break=self._even_break_of("long"),
+            short_even_break=self._even_break_of("short"),
+            long_trail_stop=self._long_stop,
+            short_trail_stop=self._short_stop,
+            long_lock_ratio=self._lock_ratio["long"],
+            short_lock_ratio=self._lock_ratio["short"],
+            long_chase_price=self._chase_level("long"),
+            short_chase_price=self._chase_level("short"),
+            long_resting_price=float(long_r.get("price") or 0.0) if self._pending.get("long") else 0.0,
+            long_resting_qty=float(long_r.get("qty") or 0.0) if self._pending.get("long") else 0.0,
+            long_resting_status=str(long_r.get("status") or ""),
+            short_resting_price=float(short_r.get("price") or 0.0) if self._pending.get("short") else 0.0,
+            short_resting_qty=float(short_r.get("qty") or 0.0) if self._pending.get("short") else 0.0,
+            short_resting_status=str(short_r.get("status") or ""),
+            net_qty=decision.net_qty,
+            net_side=decision.net_side,
+            winner_side=decision.winner,
+            loser_side=decision.loser,
+            net_with_winner=decision.net_with_winner,
+            hedge_phase=decision.phase,
+            next_action=decision.action,
+            next_action_ko=decision.label_ko(),
+            scale_price=self._scale_level,
+            leader_side=self._leader,
+            base_interval=self.base_interval,
+            price_distance_pct=dist,
+            winner_add_interval=self.winner_add_interval,
+            long_next_entry=self._entries("long") + 1 if self._qty("long") > 0 else 0,
+            short_next_entry=self._entries("short") + 1 if self._qty("short") > 0 else 0,
+            long_next_interval=self._get_interval_pct(self._entries("long") + 1) if self._qty("long") > 0 else self.base_interval,
+            short_next_interval=self._get_interval_pct(self._entries("short") + 1) if self._qty("short") > 0 else self.base_interval,
+            grid_expand_on=bool(self.expand_interval),
+            expand_start_n=int(self.expand_start),
+            expand_ratio_live=float(self.expand_ratio),
+            lot_multiplier=float(self.lot_multiplier),
+            max_entries=self.max_entries,
+            partial_close_ratio=self.partial_close_ratio,
+            confirm_bars=self.confirm_bars,
+            max_loss_pct=self._risk.max_loss_pct if self._risk else 0.30,
+            basket_sl_pct=self.basket_sl,
+            basket_tp_pct=self.basket_tp,
+            investment_loss_pct=loss_pct,
+            combined_margin=self._est_margin("long", price) + self._est_margin("short", price),
+            lock_label_long=lock_label(self._lock_ratio["long"]),
+            lock_label_short=lock_label(self._lock_ratio["short"]),
+        )
+
+    def _apply_knobs(self, raw: str) -> None:
+        import json
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except Exception as exc:
+            async_logger.warning(f"전략 값 반영 실패: {exc}", "Strategy01")
+            return
+        knobs = parse_knobs(data)
+        if not knobs:
+            return False
+        grid_changed = False
+        if "base_interval" in knobs:
+            self.base_interval = knobs["base_interval"]
+            grid_changed = True
+        if "winner_add_interval" in knobs:
+            self.winner_add_interval = knobs["winner_add_interval"]
+            grid_changed = True
+        if "expand_ratio" in knobs:
+            self.expand_ratio = knobs["expand_ratio"]
+            grid_changed = True
+        if "expand_start" in knobs:
+            self.expand_start = int(knobs["expand_start"])
+            grid_changed = True
+        if "expand_interval" in knobs:
+            self.expand_interval = bool(knobs["expand_interval"])
+            grid_changed = True
+        if "lot_multiplier" in knobs:
+            self.lot_multiplier = knobs["lot_multiplier"]
+            grid_changed = True
+        if "max_entries_per_side" in knobs:
+            self.max_entries = int(knobs["max_entries_per_side"])
+            grid_changed = True
+        if "basket_tp" in knobs:
+            self.basket_tp = knobs["basket_tp"]
+            if self._basket:
+                self._basket.basket_tp = knobs["basket_tp"]
+        if "basket_sl" in knobs:
+            self.basket_sl = knobs["basket_sl"]
+            if self._basket:
+                self._basket.basket_sl = knobs["basket_sl"]
+        if "partial_close_ratio" in knobs:
+            self.partial_close_ratio = knobs["partial_close_ratio"]
+        if "confirm_bars" in knobs:
+            self.confirm_bars = int(knobs["confirm_bars"])
+            if self._trend_detector:
+                self._trend_detector.confirm_bars = self.confirm_bars
+        if "exposure_drop_count" in knobs and self._trend_detector:
+            self._trend_detector.exposure_drop_count = int(knobs["exposure_drop_count"])
+        if "swing_lookback" in knobs and self._trend_detector:
+            self._trend_detector.swing_lookback = int(knobs["swing_lookback"])
+        if "trail_keep_small" in knobs:
+            self.trail_keep_small = knobs["trail_keep_small"]
+        if "trail_keep_large" in knobs:
+            self.trail_keep_large = knobs["trail_keep_large"]
+        if "trail_large_profit_pct" in knobs:
+            self.trail_large_profit_pct = knobs["trail_large_profit_pct"]
+        if "trail_activate_pct" in knobs:
+            self.trail_activate_pct = knobs["trail_activate_pct"]
+        if "max_loss_pct" in knobs:
+            if self._risk:
+                self._risk.max_loss_pct = knobs["max_loss_pct"]
+            if self._tracker:
+                self._tracker.max_loss_pct = knobs["max_loss_pct"]
+        if "investment_usdt" in knobs:
+            self.investment = knobs["investment_usdt"]
+            if self._tracker:
+                self._tracker.investment_usdt = self.investment
+            if self._basket:
+                self._basket._investment = self.investment
+        for key in (
+            "profit_trail", "chase_adds", "adverse_martingale", "trail_blocks_reverse",
+            "use_long", "use_short", "stop_reverse_on_trend",
+        ):
+            if key in knobs:
+                setattr(self, key, bool(knobs[key]))
+        async_logger.info(f"[{self.symbol}] 매매 페이지 전략 값 반영 — 다음 틱부터", "Strategy01")
+        return grid_changed
+
+    async def _rearm_adds(self) -> None:
+        """간격을 바꾼 뒤 평균가로 그리드를 다시 걸고, 걸려 있던 추가 지정가를 새 가격으로 바꾼다."""
+        price = self._last_ticker_price
+        if price <= 0 or not self._tracker or self._cycling or self._awaiting_entry:
+            return
+        self._arm_grids(price)
+        for side in ("long", "short"):
+            if self._grid_busy.get(side):
+                continue
+            if self._pending.get(side):
+                await self._cancel_resting(side)
+            self._grid_next_try[side] = 0.0
+        unreal = 0.0
+        if self._qty("long") > 0 and self._avg("long") > 0:
+            unreal += (price - self._avg("long")) * self._qty("long")
+        if self._qty("short") > 0 and self._avg("short") > 0:
+            unreal += (self._avg("short") - price) * self._qty("short")
+        decision = decide(self._view(price, self._combined_pnl(unreal, price), False))
+        self._publish_cycle(price, self._combined_pnl(unreal, price), decision)
+        for side in ("long", "short"):
+            if self._grid_busy.get(side):
+                continue
+            plan = self._resting_plan(
+                side, price,
+                self._view(price, self._combined_pnl(unreal, price), False),
+                decision.shift_active, decision.winner, decision.net_with_winner,
+            )
+            if plan.action not in ("place", "replace", "market"):
+                continue
+            self._grid_busy[side] = True
+            await self._apply_add_plan(side, plan, price)
+
+    def _watch_grid(self, price: float) -> None:
+        """틱마다 다음 추가 가격을 맞춘다. 레벨에 미체결 지정가를 미리 걸어 둔다."""
+        self._arm_grids(price)
+        self._sync_resting(price)
+
+    async def _grid_entry(self, side: str, price: float) -> None:
+        """호환용. 새 경로는 _sync_resting 이다."""
+        self._sync_resting(price)
 
     async def _periodic_sync(self) -> None:
         """Bitget 포지션과 로컬 장부를 주기적으로 맞춘다 (진행 중인 추가 진입이 없을 때만)."""
         try:
             if not any(self._grid_busy.values()) and not self._cycling:
+                await self._confirm_resting_fills()
                 await self._reconcile_exchange_positions(force=False, reason="periodic")
         except Exception as exc:
             async_logger.warning(f"[{self.symbol}] 주기 동기화 오류: {exc}", "Strategy01")
@@ -1268,40 +1885,19 @@ class GridMartingaleStrategy(BaseStrategy):
     # ── 추세 전환 대응 ────────────────────────────────────────────────────────
 
     async def _handle_trend_stage(self, stage: ReverseStage) -> None:
-        st = shared.get_state()
+        """방향봉은 체제만 바꾼다. 청산·반대 진입은 틱의 `_on_price` 가 한다.
 
+        profit_trail 이 켜져 있어도 여기서 반대 진입을 막지 않는다.
+        막으려면 grid.trail_blocks_reverse 를 켠다.
+        """
         if stage == ReverseStage.WARNING and self.stop_reverse_on_trend:
-            # 1단계: 불리한 방향 추가 진입 중지 (`_adds_blocked` 가 틱 감시를 막고, 대기 중인 지정가는 취소)
-            async_logger.info("추세 전환 1단계(경고): 추가 진입 중지", "Strategy01")
-            await self._reconcile_pending()
-
-        elif self.profit_trail and stage in (ReverseStage.CONFIRMED, ReverseStage.FINAL):
-            return
-
-        elif stage == ReverseStage.CONFIRMED:
-            # 2단계: 불리한 방향 50% 정리
-            ratio = self.partial_close_ratio
             async_logger.info(
-                f"추세 전환 2단계(확인): {ratio*100:.0f}% 정리", "Strategy01"
+                "추세 전환 1단계(경고): 눌림목 — 추가 선주문을 취소하고 전환 확정 전까지 기다립니다",
+                "Strategy01",
             )
-            trend = self._trend_detector.trend if self._trend_detector else TrendState.NEUTRAL
-            price = self._last_ticker_price
-            if trend == TrendState.BULLISH and st.long_qty > 0:
-                await self._close_side("long", round(st.long_qty * ratio, 4), price)
-            elif trend == TrendState.BEARISH and st.short_qty > 0:
-                await self._close_side("short", round(st.short_qty * ratio, 4), price)
-
-        elif stage == ReverseStage.FINAL:
-            # 3단계: 나머지 전부 정리 → 방향 전환
-            async_logger.info("추세 전환 3단계(확정): 전체 정리 후 방향 전환", "Strategy01")
-            restart = True
-            # 리버스 카운터 증가
-            if self._risk:
-                self._risk.record_reversal()
-                if self._risk.check_reversal_limit():
-                    async_logger.warning("일일 최대 방향전환 횟수 초과. 신규 진입 중단.", "Strategy01")
-                    restart = False
-            await self._execute_basket_close("manual", restart=restart)
+            for side in ("long", "short"):
+                if self._pending.get(side):
+                    await self._cancel_resting(side)
 
     # ── 바스켓 청산 / 새 사이클 ───────────────────────────────────────────────
 
@@ -1328,6 +1924,8 @@ class GridMartingaleStrategy(BaseStrategy):
                 if oid:
                     await self._order_mgr.cancel(oid)
                     self._pending[side] = ""
+                self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
+            self._clear_shift()
 
             st = shared.get_state()
             long_qty, short_qty = self._tracker.long_qty, self._tracker.short_qty
@@ -1390,6 +1988,7 @@ class GridMartingaleStrategy(BaseStrategy):
             self._short_grid.reset()
 
         self._reset_trail_book()
+        self._clear_shift()
         self._prev_bar_close = 0.0
         self._bar_close = 0.0
         self._pending = {"long": "", "short": ""}

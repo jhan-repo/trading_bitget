@@ -543,15 +543,47 @@ class BitgetRest:
             self._warn(f"마진 모드 조회 실패: {exc}")
         return None
 
-    async def set_position_mode(self, symbol: str, hedge: bool = True) -> bool:
-        """hedge_mode 설정 (양매매 필수). 포지션·주문이 있으면 거래소가 거부할 수 있다."""
+    async def fetch_position_mode(self) -> Optional[str]:
+        """계좌 holdMode. 'hedge_mode' | 'one_way_mode' | None(조회 실패)."""
         try:
-            await self._exchange.set_position_mode(hedge, symbol)
-            return True
+            res = await self._exchange.privateUtaGetV3AccountSettings()
+            mode = str((res.get("data") or {}).get("holdMode") or "").strip().lower()
         except Exception as exc:
-            self._warn(f"포지션 모드 설정 실패(hedge={hedge}): {exc} "
-                       "— 이미 헤지 모드이면 무시해도 됩니다")
+            self._warn(f"포지션 모드 조회 실패: {exc}")
+            return None
+        if mode in ("hedge_mode", "one_way_mode"):
+            return mode
+        return None
+
+    async def set_position_mode(self, symbol: str, hedge: bool = True) -> bool:
+        """UTA hedge_mode 설정. 롱·숏을 동시에 두려면 필수.
+
+        클래식 mix setPositionMode 는 UTA 에서 포지션 모드를 바꾸지 못하므로 호출하지 않는다.
+        holdMode 는 계정 단위다. 포지션·미체결이 있으면 거래소가 거절한다.
+        """
+        _ = symbol
+        want = "hedge_mode" if hedge else "one_way_mode"
+        current = await self.fetch_position_mode()
+        if current == want:
+            return True
+        post = getattr(self._exchange, "privateUtaPostV3AccountSetHoldMode", None)
+        if post is None:
+            self._warn("UTA set-hold-mode 를 호출할 수 없습니다")
             return False
+        res: Any = None
+        try:
+            res = await post({"holdMode": want})
+        except Exception as exc:
+            self._warn(f"포지션 모드 설정 실패({want}): {exc}")
+        code = str((res or {}).get("code") or "")
+        actual = await self.fetch_position_mode()
+        if actual == want:
+            return True
+        if code in ("00000", "0") and actual is None:
+            self._warn("포지션 모드 요청은 성공 코드이나 재조회가 비었습니다")
+            return True
+        self._warn(f"헤지 모드 확인 실패: 요청={want} 조회={actual or '없음'} 응답={res}")
+        return False
 
     @staticmethod
     def _warn(msg: str) -> None:

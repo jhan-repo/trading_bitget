@@ -115,6 +115,7 @@ class BacktestEngine:
 
         # 과거 데이터 로드
         candles = await self._load_candles(start_dt, end_dt, rest)
+        self._candles_used = candles
         if not candles:
             async_logger.warning("백테스트 데이터 없음", "Backtest")
             return {"status": "no_data", "candle_count": 0}
@@ -129,14 +130,21 @@ class BacktestEngine:
                 f"백테스트 청산 없음: 봉={len(candles)}",
                 "Backtest",
             )
-            return {
+            empty = {
                 "status": "no_baskets",
                 "candle_count": len(candles),
                 "data_start": int(candles[0]["ts"]),
                 "data_end": int(candles[-1]["ts"]),
+                "total_net_pnl": 0.0,
+                "total_fee": 0.0,
+                "mdd_pct": 0.0,
+                "total_entries": 0,
             }
+            empty.update(getattr(self, "_sweep_stats", {}))
+            return empty
         result["status"] = "ok"
         result["candle_count"] = len(candles)
+        result.update(getattr(self, "_sweep_stats", {}))
         result["data_start"] = int(candles[0]["ts"])
         result["data_end"] = int(candles[-1]["ts"])
         async_logger.info(
@@ -145,6 +153,30 @@ class BacktestEngine:
             f"ROI={result.get('roi_pct',0):.2f}%",
             "Backtest"
         )
+        return result
+
+    async def run_candles(self, candles: List[Dict]) -> Dict[str, Any]:
+        """이미 가진 봉으로만 시뮬레이션. 설정을 파일에 쓰지 않는다."""
+        self._baskets = []
+        self._orders = []
+        if not candles:
+            return {"status": "no_data", "candle_count": 0}
+        await self._simulate(candles)
+        result = calc_metrics(self._baskets, self.investment)
+        stats = getattr(self, "_sweep_stats", {})
+        if not result:
+            result = {
+                "status": "no_baskets",
+                "candle_count": len(candles),
+                "total_net_pnl": 0.0,
+                "total_fee": 0.0,
+                "mdd_pct": 0.0,
+                "total_entries": 0,
+            }
+        else:
+            result["status"] = "ok"
+            result["candle_count"] = len(candles)
+        result.update(stats)
         return result
 
     async def _load_candles(self, start_dt: datetime, end_dt: datetime,
@@ -266,11 +298,28 @@ class BacktestEngine:
             long_entries = short_entries = 0
             return realized
 
-        # 최초 진입
+        # 스윕용. 그리드 간격은 아래 불리한 쪽 추가에만 쓰인다.
+        both_bars = 0
+        add_count = 0
+        net_sign = 0
+        net_flipped = False
+
+        def _note_net() -> None:
+            nonlocal net_sign, net_flipped
+            if long_qty <= 0 and short_qty <= 0:
+                return
+            sign = 1 if long_qty > short_qty + 1e-12 else (-1 if short_qty > long_qty + 1e-12 else 0)
+            if net_sign and sign and sign != net_sign:
+                net_flipped = True
+            if sign:
+                net_sign = sign
+
+        # 최초 진입 (양방향). 간격 추가가 아니므로 add_count 에 넣지 않는다.
         first_price = candles[0]["close"]
         open_position("long", initial_lot, first_price, True)
         open_position("short", initial_lot, first_price, True)
         basket_start = candles[0]["ts"]
+        _note_net()
 
         for i, candle in enumerate(candles):
             if self._progress_cb:
@@ -278,20 +327,25 @@ class BacktestEngine:
 
             price = candle["close"]
             ts = candle["ts"]
+            if long_qty > 0 and short_qty > 0:
+                both_bars += 1
 
-            # 추가 진입 체크
+            # 추가 진입 체크 — base_interval 은 이 불리한 쪽 추가에만 쓴다.
             max_entries = int(grid_cfg.get("max_entries_per_side", 99))
             if long_entries < max_entries:
                 threshold = get_interval(long_entries + 1)
                 if unrealized_loss_pct("long", price) >= threshold:
                     lot = get_lot(long_entries + 1)
                     open_position("long", lot, price, True)
+                    add_count += 1
 
             if short_entries < max_entries:
                 threshold = get_interval(short_entries + 1)
                 if unrealized_loss_pct("short", price) >= threshold:
                     lot = get_lot(short_entries + 1)
                     open_position("short", lot, price, True)
+                    add_count += 1
+            _note_net()
 
             # 익절 체크
             bp = calc_basket_pnl(price)
@@ -319,3 +373,12 @@ class BacktestEngine:
                 open_position("short", initial_lot, next_price, True)
 
             await asyncio.sleep(0)  # 이벤트 루프 양보
+
+        self._sweep_stats = {
+            "both_side_bars": both_bars,
+            "bar_count": total,
+            "both_side_pct": (both_bars / total * 100.0) if total else 0.0,
+            "add_count": add_count,
+            "net_flipped": net_flipped,
+            "trade_count": len(self._orders) + add_count + 2,
+        }

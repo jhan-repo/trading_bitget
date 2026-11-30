@@ -48,12 +48,19 @@ class TrendDetector:
 
         # 2단계 이후 반등 추적
         self._post_break_candles: int = 0
-        self._break_price: float = 0.0        # 이탈된 저점/고점
+        self._break_price: float = 0.0        # 눌림 시작 때 찍어 둔 스윙
+        self._warn_extreme: float = 0.0       # 이걸 종가가 넘으면 눌림이 끝남
         self._post_break_high: float = 0.0
         self._post_break_low: float = float("inf")
 
-    def add_candle(self, candle: Dict) -> None:
+    def add_candle(self, candle: Dict) -> bool:
+        """새 봉이면 True. 같은 ts 갱신은 False — 확인 봉을 틱마다 세지 않는다."""
+        ts = int(candle.get("ts") or 0)
+        if ts and self._candles and int(self._candles[-1].get("ts") or 0) == ts:
+            self._candles[-1] = candle
+            return False
         self._candles.append(candle)
+        return True
 
     def update_exposure(self, net_exposure: float) -> None:
         """순 노출(롱 - 숏 포지션 가치) 업데이트"""
@@ -72,12 +79,17 @@ class TrendDetector:
                 TrendState.BULLISH if recent[-1] >= mid else TrendState.BEARISH
             )
 
-        # 1단계: 순노출 연속 감소 경고
-        if self._reverse_stage == ReverseStage.NONE:
-            if self._check_exposure_drop():
-                self._reverse_stage = ReverseStage.WARNING
+        # 눌림이 원추세를 다시 넘으면 경고를 거둔다 (1틱이 아니라 종가가 극값을 갱신).
+        if self._reverse_stage in (ReverseStage.WARNING, ReverseStage.CONFIRMED):
+            if self._resumed(candles[-1]):
+                self._clear_stage()
 
-        # 2단계: 저점/고점 종가 이탈 확인
+        # 1단계: 순노출 연속 감소 또는 방향봉 K개 연속 역행. 1틱·1봉은 눌림이 아니다.
+        if self._reverse_stage == ReverseStage.NONE:
+            if self._check_exposure_drop() or self._check_price_pullback(candles):
+                self._arm_warning(candles)
+
+        # 2단계: 눌림이 시작될 때 찍어 둔 스윙을 종가가 이탈
         if self._reverse_stage == ReverseStage.WARNING:
             if self._check_level_break(candles):
                 self._reverse_stage = ReverseStage.CONFIRMED
@@ -100,12 +112,25 @@ class TrendDetector:
 
     def reset(self) -> None:
         """바스켓 리셋 또는 추세 전환 완료 후 초기화"""
+        self._clear_stage()
+        self._exposure_history.clear()
+
+    def _clear_stage(self) -> None:
         self._reverse_stage = ReverseStage.NONE
         self._post_break_candles = 0
         self._break_price = 0.0
+        self._warn_extreme = 0.0
         self._post_break_high = 0.0
         self._post_break_low = float("inf")
-        self._exposure_history.clear()
+
+    @property
+    def stage_name(self) -> str:
+        return {
+            ReverseStage.NONE: "none",
+            ReverseStage.WARNING: "warning",
+            ReverseStage.CONFIRMED: "confirmed",
+            ReverseStage.FINAL: "final",
+        }[self._reverse_stage]
 
     @property
     def stage(self) -> ReverseStage:
@@ -130,26 +155,58 @@ class TrendDetector:
                 return False
         return True
 
-    def _check_level_break(self, candles: List[Dict]) -> bool:
-        """최근 N봉 저점/고점 종가 이탈 여부"""
-        recent = candles[-self.swing_lookback:]
-        if not recent:
-            return False
-
-        last_close = candles[-1]["close"]
-
+    def _arm_warning(self, candles: List[Dict]) -> None:
+        """눌림 시작. 스윙은 지금 봉을 빼서, 하락 다리 자체가 저점이 되지 않게 한다."""
+        self._reverse_stage = ReverseStage.WARNING
+        prior = list(candles[-self.swing_lookback:-1]) or list(candles[:-1]) or list(candles)
         if self._trend == TrendState.BULLISH:
-            # 상승 추세 → 저점 이탈 감지
-            swing_low = min(c["low"] for c in recent[:-1])
-            if last_close < swing_low:
-                self._break_price = swing_low
-                return True
+            self._break_price = min(float(c["low"]) for c in prior)
+            self._warn_extreme = max(float(c["high"]) for c in prior)
         elif self._trend == TrendState.BEARISH:
-            # 하락 추세 → 고점 돌파 감지
-            swing_high = max(c["high"] for c in recent[:-1])
-            if last_close > swing_high:
-                self._break_price = swing_high
-                return True
+            self._break_price = max(float(c["high"]) for c in prior)
+            self._warn_extreme = min(float(c["low"]) for c in prior)
+
+    def _resumed(self, candle: Dict) -> bool:
+        if self._warn_extreme <= 0:
+            return False
+        close = float(candle.get("close") or 0)
+        if self._trend == TrendState.BULLISH:
+            return close > self._warn_extreme
+        if self._trend == TrendState.BEARISH:
+            return close < self._warn_extreme
+        return False
+
+    def _check_price_pullback(self, candles: List[Dict]) -> bool:
+        """방향봉 K개(exposure_drop_count) 연속 역행 종가. 1봉은 눌림이 아니다."""
+        n = self.exposure_drop_count
+        if self._trend not in (TrendState.BULLISH, TrendState.BEARISH) or len(candles) < n + 1:
+            return False
+        closes = [float(c["close"]) for c in candles[-(n + 1):]]
+        if self._trend == TrendState.BULLISH:
+            return all(closes[i] < closes[i - 1] for i in range(1, len(closes)))
+        return all(closes[i] > closes[i - 1] for i in range(1, len(closes)))
+
+    def _check_level_break(self, candles: List[Dict]) -> bool:
+        """눌림 시작 때 찍어 둔 스윙을 종가가 이탈했는지."""
+        if not candles:
+            return False
+        last_close = float(candles[-1]["close"])
+        level = self._break_price
+        if level <= 0:
+            recent = candles[-self.swing_lookback:]
+            if len(recent) < 2:
+                return False
+            if self._trend == TrendState.BULLISH:
+                level = min(float(c["low"]) for c in recent[:-1])
+            elif self._trend == TrendState.BEARISH:
+                level = max(float(c["high"]) for c in recent[:-1])
+            else:
+                return False
+            self._break_price = level
+        if self._trend == TrendState.BULLISH and last_close < level:
+            return True
+        if self._trend == TrendState.BEARISH and last_close > level:
+            return True
         return False
 
     def _check_failed_recovery(self, candles: List[Dict]) -> bool:

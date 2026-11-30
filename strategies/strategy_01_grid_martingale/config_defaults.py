@@ -29,6 +29,11 @@ CFD_DEFAULTS: Dict[str, Any] = {
     "trail_activate_pct": 0.003,
     "taker_fee_rate": 0.0006,
     "funding_interval_hours": 8,
+    "chase_adds": True,
+    "adverse_martingale": True,
+    "trail_blocks_reverse": False,
+    # 이긴 쪽 추격·비중 이동 반복 간격. base_interval(불리한 쪽)과 별개.
+    "winner_add_interval": 0.06,
 }
 
 # 기본 선물 파라미터 (TQQQ, BTC 등 USDT 무기한)
@@ -52,6 +57,10 @@ FUTURES_DEFAULTS: Dict[str, Any] = {
     "trail_activate_pct": 0.003,
     "taker_fee_rate": 0.0006,
     "funding_interval_hours": 8,
+    "chase_adds": True,
+    "adverse_martingale": True,
+    "trail_blocks_reverse": False,
+    "winner_add_interval": 0.06,
 }
 
 

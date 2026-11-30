@@ -11,6 +11,7 @@ execution:
   ws_ack_timeout_sec: 2.0
 grid:
   base_interval: 0.06
+  winner_add_interval: 0.06
   basket_sl: 0.15
   basket_tp: 0.05
   expand_interval: true
@@ -20,6 +21,9 @@ grid:
   lot_multiplier: 1.2
   max_entries_per_side: 8
   profit_trail: true
+  chase_adds: true
+  adverse_martingale: true
+  trail_blocks_reverse: false
   stop_reverse_on_trend: true
   trail_keep_large: 0.75
   trail_keep_small: 0.6667

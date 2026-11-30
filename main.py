@@ -307,8 +307,19 @@ async def engine_main() -> None:
             f"{inst.label(environment)} 환경에 심볼이 없습니다: {symbol}\n"
             f"[매매] 페이지에서 종목을 저장한 뒤 엔진을 다시 시작하세요 ({CONFIG_PATH.name}).{hint}"
         )
-    # 헤지 모드 + 마진 모드 + 레버리지를 거래소에 적용 (실패하면 로그에 경고가 남는다)
-    await rest.set_position_mode(symbol, hedge=True)
+    # 헤지 모드(롱·숏 동시)를 UTA set-hold-mode 로 확인하고, 아니면 시작하지 않는다.
+    # 원웨이면 반대 주문이 기존 포지션을 청산한다.
+    hedge_ok = await rest.set_position_mode(symbol, hedge=True)
+    actual_mode = await rest.fetch_position_mode()
+    update_state(position_mode=actual_mode or "")
+    logger.info("포지션 모드: 요청=hedge_mode · 거래소=%s", actual_mode or "확인 불가")
+    if actual_mode == "one_way_mode" or not hedge_ok:
+        raise ValueError(
+            "헤지 모드(hedge_mode)가 아닙니다. 롱과 숏을 동시에 둘 수 없어 "
+            "반대 진입이 기존 포지션을 없앨 수 있습니다. "
+            "포지션과 미체결 주문을 모두 정리한 뒤 다시 시작하세요. "
+            f"(조회값={actual_mode or '확인 불가'})"
+        )
     await rest.set_margin_mode(symbol, margin_mode)
     lev_ok = await rest.set_leverage(symbol, leverage, margin_mode)
     # 설정 요청이 실제로 반영됐는지 거래소 값을 다시 읽어 확인한다 (UTA 는 요청 누락 시 조용히 교차가 된다)

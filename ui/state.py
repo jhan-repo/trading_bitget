@@ -52,6 +52,52 @@ class SharedState:
     short_entries: int = 0
     short_grid_price: float = 0.0   # 내부 감시 중인 숏 추가 진입 가격 (0 = 없음)
 
+    # ── 전략 표시 (엔진이 틱마다 갱신) ─────────
+    long_even_break: float = 0.0
+    short_even_break: float = 0.0
+    long_trail_stop: float = 0.0
+    short_trail_stop: float = 0.0
+    long_lock_ratio: float = 0.0
+    short_lock_ratio: float = 0.0
+    lock_label_long: str = ""
+    lock_label_short: str = ""
+    long_chase_price: float = 0.0
+    short_chase_price: float = 0.0
+    long_resting_price: float = 0.0
+    long_resting_qty: float = 0.0
+    long_resting_status: str = ""
+    short_resting_price: float = 0.0
+    short_resting_qty: float = 0.0
+    short_resting_status: str = ""
+    net_qty: float = 0.0             # 롱 수량 − 숏 수량
+    net_side: str = ""               # long / short / flat
+    winner_side: str = ""
+    loser_side: str = ""
+    net_with_winner: bool = False
+    hedge_phase: str = ""
+    next_action: str = ""
+    next_action_ko: str = ""
+    scale_price: float = 0.0
+    leader_side: str = ""
+    base_interval: float = 0.0
+    price_distance_pct: float = 0.0  # base_interval / leverage
+    winner_add_interval: float = 0.0
+    long_next_entry: int = 0
+    short_next_entry: int = 0
+    long_next_interval: float = 0.0
+    short_next_interval: float = 0.0
+    grid_expand_on: bool = False
+    expand_start_n: int = 6
+    expand_ratio_live: float = 1.1
+    max_entries: int = 0
+    partial_close_ratio: float = 0.0
+    confirm_bars: int = 0
+    max_loss_pct: float = 0.30
+    basket_sl_pct: float = 0.0
+    investment_loss_pct: float = 0.0
+    combined_margin: float = 0.0
+    position_mode: str = ""          # hedge_mode / one_way_mode / ""
+
     # ── 바스켓 ────────────────────────────────
     basket_pnl: float = 0.0         # 합산 미실현 P&L
     basket_pnl_pct: float = 0.0     # 합산 P&L %
@@ -117,6 +163,7 @@ class SharedState:
     cmd_leverage: int = 0               # 시작 명령과 함께 오는 레버리지. 0 = 변경 없음
     cmd_margin_mode: str = ""           # 시작 명령과 함께 오는 마진 모드 isolated|crossed. '' = 변경 없음
     cmd_auto_reentry: str = ""          # 자동 재진입 on|off. '' = 변경 없음
+    cmd_apply_strategy: str = ""        # 매매 페이지가 넘긴 전략 JSON. '' = 없음
 
     # ── 에러 메시지 ───────────────────────────
     last_error: str = ""
@@ -139,7 +186,7 @@ _CMD_KEYS = (
 )
 _CMD_VALUE_KEYS = ("cmd_first_entry_usdt", "cmd_investment_usdt")  # 값을 싣는 명령 (0 이하는 무시)
 _CMD_INT_KEYS = ("cmd_leverage",)     # 정수 값을 싣는 명령 (0 이하는 무시)
-_CMD_STR_KEYS = ("cmd_margin_mode", "cmd_auto_reentry")  # 문자열 값을 싣는 명령 (빈 값은 무시)
+_CMD_STR_KEYS = ("cmd_margin_mode", "cmd_auto_reentry", "cmd_apply_strategy")  # 문자열 값을 싣는 명령 (빈 값은 무시)
 
 
 def normalize_margin_mode(value: Any) -> str:

@@ -265,6 +265,38 @@ def test_permission_probe_read_only_key_gets_permission_denied() -> None:
     assert info["level"] == perm.LEVEL_READ and info["source"] == "probe"
 
 
+def test_set_position_mode_uses_uta_hold_mode() -> None:
+    """클래식 set_position_mode 가 아니라 UTA set-hold-mode 로 헤지를 건다."""
+    class _Hold(_Ex):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mode = "one_way_mode"
+            self.bodies: list = []
+            self.classic = 0
+
+        async def privateUtaGetV3AccountSettings(self) -> Dict[str, Any]:
+            return {"data": {"holdMode": self.mode, "symbolConfigList": []}}
+
+        async def privateUtaPostV3AccountSetHoldMode(self, body: Dict[str, Any]) -> Dict[str, Any]:
+            self.bodies.append(dict(body))
+            self.mode = str(body.get("holdMode"))
+            return {"code": "00000", "msg": "success"}
+
+        async def set_position_mode(self, *a: Any, **k: Any) -> None:
+            self.classic += 1
+
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _Hold()
+    r._exchange = ex  # type: ignore[assignment]
+    assert asyncio.run(r.set_position_mode("BTC/USDT:USDT", hedge=True)) is True
+    assert ex.bodies == [{"holdMode": "hedge_mode"}]
+    assert ex.classic == 0
+    assert asyncio.run(r.fetch_position_mode()) == "hedge_mode"
+    # 이미 헤지면 다시 쓰지 않는다
+    assert asyncio.run(r.set_position_mode("BTC/USDT:USDT", hedge=True)) is True
+    assert len(ex.bodies) == 1
+
+
 def test_permission_probe_write_key_gets_order_not_found() -> None:
     r, ex = _rest()
     ex.account_info = ccxt.PermissionDenied("spot permission required")

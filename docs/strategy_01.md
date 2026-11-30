@@ -35,10 +35,19 @@
 
 ### 간격 확대 계산식
 
+이 간격은 **불리한 쪽(물린 쪽) 마틴게일 추가**에만 쓴다.
+이긴 쪽 추격과 비중 이동 반복은 `grid.winner_add_interval` (기본 0.06, 같은 단위)이다.
+
+저장값은 계좌 미실현 손실 비율이다. 가격 거리 = `base_interval / 레버리지`.
+10배·0.06 → 가격 0.6%. 화면에서 가격 %로 입력하면 레버리지를 곱해 이 단위로 저장한다.
+테이커 기본 0.06%/편(왕복 0.12%)은, 10배에서 한 칸(0.6%)의 상당 부분이다. 시장가로 통과 체결하면 그 수수료가 붙는다.
+
 ```
-1~6회:   간격 = base_interval (기본 6%)
-7회 이후: 간격(n) = base_interval × expand_ratio^(n - expand_start)
-          예) 7회차 = 6% × 1.1^1 = 6.6%
+entry_no < expand_start:  간격 = base_interval
+entry_no >= expand_start: 간격 = base_interval × expand_ratio^(entry_no - expand_start + 1)
+
+expand_start 기본 6 → 1~5회차는 base, 6회차부터 확대.
+예) 6회차 = 6% × 1.1^1 = 6.6%, 7회차 = 6% × 1.1^2
 ```
 
 ### 마틴게일 랏 계산식
