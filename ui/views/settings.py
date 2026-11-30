@@ -240,12 +240,29 @@ with tab3:
 
     col1, col2 = st.columns(2)
     with col1:
+        from strategies.strategy_01_grid_martingale.entry_amount import (
+            ENTRY_UNIT_COST,
+            ENTRY_UNITS,
+            normalize_entry_unit,
+        )
+        _units = list(ENTRY_UNITS)
+        _unit_now = normalize_entry_unit(g.get("first_entry_unit"))
+        first_entry_unit = st.radio(
+            "첫 진입 금액 단위 — 매매 페이지와 같은 값",
+            _units,
+            index=_units.index(_unit_now),
+            horizontal=True,
+            format_func=lambda u: "cost-usdt · 증거금" if u == ENTRY_UNIT_COST else "value-usdt · 명목가치",
+            help="기본은 cost-usdt 입니다. 증거금 × 레버리지가 포지션 명목가치입니다. "
+                 "value-usdt 는 명목가치이고 증거금은 금액 ÷ 레버리지입니다.",
+        )
         first_entry_usdt = st.number_input(
-            "첫 진입 금액 (cost, USDT) — 매매 페이지와 같은 값",
+            "첫 진입 금액 (USDT) — 매매 페이지와 같은 값",
             value=float(g.get("first_entry_usdt", 0.0) or 0.0),
             step=10.0, min_value=0.0,
-            help="USDT 명목가치입니다. 매매 페이지 칸의 기본값이며, 첫 진입과 자동 재진입이 "
-                 "이 금액 ÷ 그 시점 가격으로 수량을 계산합니다. 0 이하면 실주문으로 들어가지 않습니다.",
+            help="매매 페이지 칸의 기본값입니다. cost-usdt 는 금액 × 레버리지 ÷ 가격, "
+                 "value-usdt 는 금액 ÷ 가격으로 수량을 계산합니다. "
+                 "0 이하면 실주문으로 들어가지 않습니다.",
         )
         initial_lot = st.number_input(
             "최초 진입 랏 (백테스트용 수량, 코인 단위)",
@@ -330,6 +347,7 @@ with tab3:
             **(cfg.get("grid") or {}),
             "initial_lot": initial_lot, "lot_multiplier": lot_mult,
             "first_entry_usdt": first_entry_usdt,
+            "first_entry_unit": first_entry_unit,
             "base_interval": base_int, "basket_tp": basket_tp,
             "basket_sl": basket_sl, "max_entries_per_side": max_entries,
             "expand_interval": expand, "expand_start": expand_start,

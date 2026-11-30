@@ -18,6 +18,7 @@ grid:
   expand_ratio: 1.1
   expand_start: 6
   initial_lot: 0.01
+  first_entry_unit: cost-usdt
   lot_multiplier: 1.2
   max_entries_per_side: 8
   profit_trail: true

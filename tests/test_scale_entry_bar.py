@@ -120,6 +120,7 @@ def test_three_closes_under_break_do_not_open_short_until_one_interval(env) -> N
         cfg["investment_usdt"] = 100.0
         cfg["grid"]["initial_lot"] = QTY
         cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
+        cfg["grid"]["first_entry_unit"] = "value-usdt"
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["taker_fee_rate"] = 0.0006
@@ -285,6 +286,7 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
         cfg["investment_usdt"] = 500.0
         cfg["grid"]["initial_lot"] = QTY
         cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
+        cfg["grid"]["first_entry_unit"] = "value-usdt"
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["adverse_martingale"] = False
@@ -369,6 +371,7 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
         cfg["investment_usdt"] = 500.0
         cfg["grid"]["initial_lot"] = QTY
         cfg["grid"]["first_entry_usdt"] = QTY * ENTRY
+        cfg["grid"]["first_entry_unit"] = "value-usdt"
         cfg["grid"]["winner_add_interval"] = 0.06
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["adverse_martingale"] = False
@@ -410,6 +413,7 @@ def test_stop_hit_logs_once_and_does_not_close_the_winning_long(env) -> None:
         rest.pos["short"] = [0.0017, 59441.9]
         cfg = _config(rest)
         cfg["leverage"] = 10
+        cfg["grid"]["first_entry_unit"] = "value-usdt"
         cfg["grid"]["adverse_martingale"] = False
         cfg["grid"]["chase_adds"] = False
         cfg["grid"]["profit_trail"] = True

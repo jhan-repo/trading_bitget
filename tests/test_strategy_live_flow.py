@@ -282,6 +282,36 @@ def test_cost_basis_is_kept_for_reentry_and_martingale(env) -> None:
     assert strat._get_lot(3, 60000.0) == pytest.approx(0.0029)                       # 172.8/60000=0.00288
 
 
+def test_cost_usdt_scales_notional_by_leverage_and_value_does_not(env) -> None:
+    """cost-usdt 는 증거금, value-usdt 는 명목가치. 단위를 바꾸면 다음 랏도 바뀐다."""
+    import json
+
+    rest = FakeRest()
+    rest.qty_step = lambda symbol: 0.0001                # type: ignore[attr-defined]
+    rest.min_amount = lambda symbol: 0.0001              # type: ignore[attr-defined]
+    cfg = _config(rest)
+    cfg["leverage"] = 10
+    cfg["grid"].update({
+        "lot_multiplier": 1.2,
+        "first_entry_usdt": 120.0,
+    })
+    strat = GridMartingaleStrategy(cfg)
+    strat._rest = rest
+    strat._last_ticker_price = 60000.0
+    assert strat.first_entry_unit == "cost-usdt"
+    # 증거금 120 × 10배 = 명목 1200 → 0.02 BTC. 2회차는 0.024
+    assert strat._lot_from_usdt(120.0) == pytest.approx(0.02)
+    assert strat._get_lot(2, 60000.0) == pytest.approx(0.024)
+
+    strat._apply_knobs(json.dumps({"first_entry_unit": "value-usdt"}))
+    assert strat.first_entry_unit == "value-usdt"
+    assert shared.get_state().first_entry_unit == "value-usdt"
+    # 같은 120 은 이제 명목 120 → 0.002 BTC
+    assert strat._lot_from_usdt(120.0) == pytest.approx(0.002)
+    assert strat._get_lot(1, 60000.0) == pytest.approx(0.002)
+    assert strat._get_lot(2, 60000.0) == pytest.approx(0.0024)
+
+
 def _margin_rest(initial: str, stuck: bool = False) -> FakeRest:
     rest = FakeRest()
     rest.mode = initial
@@ -861,6 +891,13 @@ def test_persist_first_entry_usdt_keeps_other_grid_fields(tmp_path, monkeypatch)
     assert inst.persist_first_entry_usdt(100.0, "demo") is True
     assert inst.persist_first_entry_usdt(999.0, None) is False
     assert inst.load_settings("demo")["grid"]["first_entry_usdt"] == pytest.approx(100.0)
+    assert "first_entry_unit" not in inst.load_settings("demo")["grid"]
+    assert inst.persist_first_entry_usdt(100.0, "demo", "value-usdt") is True
+    assert inst.load_settings("demo")["grid"]["first_entry_unit"] == "value-usdt"
+    assert inst.load_settings("demo")["grid"]["basket_sl"] == pytest.approx(0.15)
+    assert inst.persist_first_entry_usdt(100.0, "demo", "cost-usdt") is True
+    assert inst.load_settings("demo")["grid"]["first_entry_unit"] == "cost-usdt"
+    assert inst.load_settings("demo")["grid"]["first_entry_usdt"] == pytest.approx(100.0)
 
 
 def test_start_uses_saved_usdt_not_initial_lot(env) -> None:
@@ -942,6 +979,7 @@ def test_restart_reentry_uses_saved_usdt_at_the_new_price(env) -> None:
         cfg["leverage"] = 10
         cfg["grid"].update({
             "first_entry_usdt": 100.0,
+            "first_entry_unit": "value-usdt",
             "initial_lot": 0.01,
             "lot_multiplier": 1.2,
             "profit_trail": False,

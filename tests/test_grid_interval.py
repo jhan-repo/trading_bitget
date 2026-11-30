@@ -60,6 +60,7 @@ def test_hot_apply_rearms_adverse_grid_not_winner_spacing(env) -> None:
         rest = FakeRest()
         cfg = _config(rest)
         cfg["leverage"] = 10
+        cfg["grid"]["first_entry_unit"] = "value-usdt"
         cfg["grid"]["base_interval"] = 0.06
         cfg["grid"]["winner_add_interval"] = 0.06
         strat = GridMartingaleStrategy(cfg)

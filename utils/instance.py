@@ -195,10 +195,13 @@ def save_settings(profile: str, cfg: Dict[str, Any]) -> None:
         yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
 
 
-def persist_first_entry_usdt(amount: float, profile: Optional[str] = None) -> bool:
-    """매매 페이지 첫 진입 금액(USDT)을 프로필 설정의 grid.first_entry_usdt 에 남긴다.
+def persist_first_entry_usdt(
+    amount: float, profile: Optional[str] = None, unit: Optional[str] = None,
+) -> bool:
+    """매매 페이지 첫 진입 금액·단위를 프로필 설정의 grid 에 남긴다.
 
-    엔진을 다시 시작해도 같은 금액을 읽게 한다. 프로필이 없으면 파일을 쓰지 않는다.
+    엔진을 다시 시작해도 같은 금액과 단위를 읽게 한다. 프로필이 없으면 파일을 쓰지 않는다.
+    unit 이 None 이면 금액만 맞추고 기존 단위는 그대로 둔다.
     """
     p = env_profile() if profile is None else normalize(profile)
     if p not in PROFILES:
@@ -211,10 +214,19 @@ def persist_first_entry_usdt(amount: float, profile: Optional[str] = None) -> bo
         return False
     cfg = load_settings(p)
     grid = dict(cfg.get("grid") or {})
+    changed = False
     prev = float(grid.get("first_entry_usdt") or 0.0)
-    if abs(prev - amount_f) < 1e-9:
+    if abs(prev - amount_f) >= 1e-9:
+        grid["first_entry_usdt"] = amount_f
+        changed = True
+    if unit is not None:
+        from strategies.strategy_01_grid_martingale.entry_amount import normalize_entry_unit
+        unit_n = normalize_entry_unit(unit)
+        if grid.get("first_entry_unit") != unit_n:
+            grid["first_entry_unit"] = unit_n
+            changed = True
+    if not changed:
         return True
-    grid["first_entry_usdt"] = amount_f
     cfg["grid"] = grid
     save_settings(p, cfg)
     return True

@@ -6,6 +6,13 @@ import time
 import streamlit as st
 import plotly.graph_objects as go
 
+from strategies.strategy_01_grid_martingale.entry_amount import (
+    ENTRY_UNIT_COST,
+    ENTRY_UNITS,
+    entry_margin,
+    entry_notional,
+    normalize_entry_unit,
+)
 from utils import instance as inst
 from utils.symbol import to_ccxt_symbol
 
@@ -36,6 +43,7 @@ def _defaults() -> dict:
         "margin_mode": mm,
         "investment_usdt": float(t.get("investment_usdt") or 100.0),
         "first_entry_usdt": float((cfg.get("grid") or {}).get("first_entry_usdt") or 0.0),
+        "first_entry_unit": normalize_entry_unit((cfg.get("grid") or {}).get("first_entry_unit")),
         "base_interval": float((cfg.get("grid") or {}).get("base_interval") or 0.06),
         "winner_add_interval": float((cfg.get("grid") or {}).get("winner_add_interval") or 0.06),
         "expand_interval": bool((cfg.get("grid") or {}).get("expand_interval", True)),
@@ -91,7 +99,7 @@ def _save_trading(symbol: str, instrument: str, leverage: int,
         for key in (
             "base_interval", "winner_add_interval", "lot_multiplier",
             "max_entries_per_side", "expand_interval", "expand_start", "expand_ratio",
-            "basket_tp", "basket_sl", "first_entry_usdt",
+            "basket_tp", "basket_sl", "first_entry_usdt", "first_entry_unit",
         ):
             if key in strategy:
                 grid[key] = strategy[key]
@@ -132,28 +140,37 @@ def _strategy_from_state() -> dict:
         "partial_close_ratio": float(st.session_state.get("trade_partial_pct") or 50.0) / 100.0,
         "max_loss_pct": float(st.session_state.get("trade_max_loss_pct") or 30.0) / 100.0,
         "first_entry_usdt": float(st.session_state.get("first_entry_usdt_input") or 0.0),
+        "first_entry_unit": normalize_entry_unit(st.session_state.get("first_entry_unit")),
     }
 
 
-def _sync_first_entry_amount(amount: float) -> None:
-    """칸에 있는 USDT 를 프로필 설정과, 돌고 있으면 엔진에도 남긴다.
+def _sync_first_entry_amount(amount: float, unit: str) -> None:
+    """칸에 있는 USDT 와 단위를 프로필 설정과, 돌고 있으면 엔진에도 남긴다.
 
-    시작 버튼을 다시 누르지 않아도 재시작·다음 재진입이 이 금액을 쓴다.
+    시작 버튼을 다시 누르지 않아도 재시작·다음 재진입이 이 금액과 단위를 쓴다.
     """
     import json
 
     amount = float(amount or 0.0)
+    unit = normalize_entry_unit(unit)
     if amount <= 0:
         return
     cfg = inst.load_settings(PROFILE)
-    saved = float((cfg.get("grid") or {}).get("first_entry_usdt") or 0.0)
-    if abs(saved - amount) >= 0.001:
-        inst.persist_first_entry_usdt(amount, PROFILE)
+    grid = cfg.get("grid") or {}
+    saved = float(grid.get("first_entry_usdt") or 0.0)
+    if abs(saved - amount) >= 0.001 or grid.get("first_entry_unit") != unit:
+        inst.persist_first_entry_usdt(amount, PROFILE, unit)
     s = get_state()
-    engine_amt = float(getattr(s, "first_entry_usdt", 0.0) or 0.0)
-    if not bool(getattr(s, "is_running", False)) or abs(engine_amt - amount) < 0.001:
+    if not bool(getattr(s, "is_running", False)):
         return
-    update_state(cmd_apply_strategy=json.dumps({"first_entry_usdt": amount}))
+    engine_amt = float(getattr(s, "first_entry_usdt", 0.0) or 0.0)
+    engine_unit = normalize_entry_unit(getattr(s, "first_entry_unit", ""))
+    if abs(engine_amt - amount) < 0.001 and engine_unit == unit:
+        return
+    update_state(cmd_apply_strategy=json.dumps({
+        "first_entry_usdt": amount,
+        "first_entry_unit": unit,
+    }))
 
 
 def _push_strategy(strategy: dict) -> None:
@@ -282,17 +299,29 @@ _direction = st.radio(
     format_func=lambda x: "롱" if x == "long" else "숏",
     key="first_entry_side",
 )
+if "first_entry_unit" not in st.session_state:
+    st.session_state["first_entry_unit"] = _D["first_entry_unit"]
+_unit = st.radio(
+    "첫 진입 금액 단위",
+    list(ENTRY_UNITS),
+    horizontal=True,
+    key="first_entry_unit",
+    format_func=lambda u: "cost-usdt · 증거금" if u == ENTRY_UNIT_COST else "value-usdt · 명목가치",
+    help="Bitget 주문 창과 같습니다. cost-usdt 는 이 주문에 넣는 증거금이고 "
+         "포지션 명목가치는 금액 × 레버리지입니다. value-usdt 는 포지션 명목가치이고 "
+         "증거금은 금액 ÷ 레버리지입니다.",
+)
 _default_usdt = float(_D["first_entry_usdt"] or 0.0) or 100.0
 _amount = st.number_input(
-    "첫 진입 금액 (cost, USDT)",
+    "첫 진입 금액 (USDT)",
     min_value=1.0, value=_default_usdt, step=10.0, format="%.2f",
     key="first_entry_usdt_input",
-    help="수량이 아니라 USDT 명목가치입니다. 첫 진입과 청산 후 자동 재진입이 "
-         "이 금액 ÷ 그 시점 가격으로 수량을 계산합니다. 프로필 설정에 저장되어 "
-         "엔진을 다시 시작해도 유지됩니다. 추가 진입은 이 금액 × 랏 배수입니다. "
-         "필요 증거금 = 이 금액 ÷ 레버리지.",
+    help="수량이 아닙니다. cost-usdt 면 수량 = 금액 × 레버리지 ÷ 그 시점 가격, "
+         "value-usdt 면 수량 = 금액 ÷ 그 시점 가격입니다. "
+         "첫 진입과 청산 후 자동 재진입, 추가 진입(금액 × 랏 배수)이 같은 단위를 씁니다. "
+         "프로필 설정에 저장되어 엔진을 다시 시작해도 유지됩니다.",
 )
-_sync_first_entry_amount(float(_amount))
+_sync_first_entry_amount(float(_amount), str(_unit))
 
 st.subheader("추가 진입 간격 (그리드 간격)")
 st.caption(
@@ -502,6 +531,7 @@ def _saved_entry() -> dict:
         "investment": float(st.session_state.get("trade_investment") or 100.0),
         "direction": str(st.session_state.get("first_entry_side") or "long"),
         "amount": float(st.session_state.get("first_entry_usdt_input") or 0.0),
+        "unit": normalize_entry_unit(st.session_state.get("first_entry_unit")),
     }
 
 
@@ -627,6 +657,7 @@ def render_live():
     running_sym = str(s.symbol or "")
     mismatch = bool(running and want and running_sym and want != running_sym)
     amount = float(entry["amount"] or 0.0)
+    unit = normalize_entry_unit(entry.get("unit"))
     lev = max(1, int(entry["leverage"] or 1))
     actual_mm = getattr(s, "margin_mode", "") or ""
     if running and actual_mm and actual_mm != entry["margin"]:
@@ -645,21 +676,38 @@ def render_live():
     too_small = False
     if running and not in_position and not mismatch:
         if s.last_price and amount > 0:
-            raw1 = amount / s.last_price
+            notional = entry_notional(amount, lev, unit)
+            margin = entry_margin(amount, lev, unit)
+            raw1 = notional / s.last_price
             qty1 = round(max(1, round(raw1 / step)) * step, 10) if step else raw1
             st.caption(
-                f"cost {amount:,.2f} USDT = {raw1:.6f} {base_coin} (현재가 {s.last_price:,.2f}) → "
+                f"{unit} {amount:,.2f} USDT × {lev}배 = 명목 {notional:,.2f} USDT"
+                if unit == ENTRY_UNIT_COST else
+                f"{unit} {amount:,.2f} USDT = 명목 {notional:,.2f} USDT"
+            )
+            st.caption(
+                f"= {raw1:.6f} {base_coin} (현재가 {s.last_price:,.2f}) → "
                 f"주문 수량 {qty1:g} {base_coin}"
                 + (f" · 수량 단위 {step:g}" if step else "")
-                + f" · 랏 배수 ×{mult:g} · 증거금 ≈ {amount / lev:,.2f} USDT ({lev}x)"
+                + f" · 랏 배수 ×{mult:g} · 증거금 {margin:,.2f} USDT"
             )
             min_qty = float(getattr(s, "min_order_qty", 0.0) or 0.0)
             too_small = bool(min_qty and raw1 < min_qty)
             if min_qty:
-                min_cost = min_qty * s.last_price
+                min_notional = min_qty * s.last_price
                 if too_small:
-                    st.error(f"최소 주문 수량 {min_qty:g} {base_coin} ≈ {min_cost:,.2f} USDT 보다 작습니다.")
-        need = amount / lev if amount else 0.0
+                    if unit == ENTRY_UNIT_COST:
+                        floor = min_notional / lev
+                        st.error(
+                            f"최소 주문 수량 {min_qty:g} {base_coin} 은 명목 {min_notional:,.2f} USDT, "
+                            f"cost-usdt 약 {floor:,.2f} USDT 보다 작습니다."
+                        )
+                    else:
+                        st.error(
+                            f"최소 주문 수량 {min_qty:g} {base_coin} 은 "
+                            f"value-usdt 약 {min_notional:,.2f} USDT 보다 작습니다."
+                        )
+        need = entry_margin(amount, lev, unit) if amount else 0.0
         avail = float(s.available_usdt or 0.0)
         if need and getattr(s, "balance_updated_at", 0.0) and need > avail:
             st.warning(f"필요 증거금 ≈ {need:,.2f} USDT · 사용 가능 {avail:,.2f} USDT "

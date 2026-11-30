@@ -535,6 +535,11 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _b("expand_interval")
     _f("lot_multiplier", 1.0, 10.0)
     _f("first_entry_usdt", 0.0, 1_000_000_000.0)
+    if "first_entry_unit" in src and src["first_entry_unit"] not in (None, ""):
+        from strategies.strategy_01_grid_martingale.entry_amount import parse_entry_unit
+        parsed_unit = parse_entry_unit(src["first_entry_unit"])
+        if parsed_unit:
+            out["first_entry_unit"] = parsed_unit
     _i("max_entries_per_side", 1, 99)
     _f("basket_tp", 0.001, 1.0)
     _f("basket_sl", 0.0, 1.0)

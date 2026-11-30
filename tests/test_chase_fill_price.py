@@ -265,6 +265,7 @@ def _strategy() -> GridMartingaleStrategy:
         "investment_usdt": 100.0,
         "grid": {
             "first_entry_usdt": 10.0,
+            "first_entry_unit": "value-usdt",
             "lot_multiplier": 1.2,
             "base_interval": 0.06,
             "winner_add_interval": 0.06,
