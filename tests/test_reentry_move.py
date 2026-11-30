@@ -330,21 +330,17 @@ def test_sl_already_flat_22002_waits_then_enters(env) -> None:
             }
             # 취소는 25575 처럼 실패하고, 스탑 조회는 주문을 못 찾는다. 포지션은 이미 없다.
             rest.stop_status = "unknown"
-
-            async def _cancel_missing(order_id: str = "", client_oid: str = "") -> bool:
-                rest.cancelled.append({"order_id": order_id, "client_oid": client_oid})
-                return False
-
-            rest.cancel_position_stop = _cancel_missing  # type: ignore[method-assign]
+            rest.cancel_missing = True
             rest.pos["long"] = [0.0, 0.0]
-            rest.fail_next_order = RuntimeError("22002 No position to close")
+            rest.reject_close = "flat"
+            shared.update_state(last_error="")
             qty = strat._tracker.long_qty
             await strat._close_side("long", qty, rest.price)
             assert strat._tracker.is_flat
             assert strat._pending_reentry
             assert strat._awaiting_entry
             assert shared.get_state().awaiting_entry is True
-            assert "22002" in shared.get_state().last_error
+            assert shared.get_state().last_error == ""
             assert "포인트" in shared.get_state().cycle_status_ko
             assert _market_opens(rest) == []
             # 같은 방향(롱)도 포인트가 위로 250 이면 들어간다.
@@ -361,7 +357,8 @@ def test_sl_already_flat_22002_waits_then_enters(env) -> None:
     asyncio.run(scenario())
 
 
-def test_external_flat_on_failed_close_does_not_auto_enter(env) -> None:
+def test_22002_while_flat_uses_already_closed_message_then_waits(env) -> None:
+    """22002 로 포지션이 비어 있으면 오류 대신 '이미 청산함'이고, 재진입은 포인트 대기다."""
     async def scenario() -> None:
         await db.init(str(env / "re7.db"))
         rest = StopRest()
@@ -379,15 +376,18 @@ def test_external_flat_on_failed_close_does_not_auto_enter(env) -> None:
                 "avg": 60000.0,
                 "even_break": 60000.0,
             }
-            rest.stop_status = "cancelled"
-            rest.pos["long"] = [0.0, 0.0]
-            rest.fail_next_order = RuntimeError("22002 No position to close")
+            rest.reject_close = "flat"
+            shared.update_state(last_error="")
+            before = len(_market_opens(rest))
             await strat._close_side("long", strat._tracker.long_qty, rest.price)
-            assert strat._awaiting_entry
-            assert not strat._pending_reentry
-            await push_reentry_move(strat, rest.price, side="short", points=250)
-            await asyncio.sleep(0.15)
-            assert _market_opens(rest) == []
+            assert strat._tracker.is_flat
+            assert strat._pending_reentry and strat._awaiting_entry
+            assert shared.get_state().last_error == ""
+            assert "포인트" in shared.get_state().cycle_status_ko
+            assert len(_market_opens(rest)) == before
+            await push_reentry_move(strat, rest.price, side="long", points=250)
+            await _wait_for(lambda: rest.pos["long"][0] > 0 and not strat._entry_inflight)
+            assert _market_opens(rest)[-1]["hold"] == "long"
         finally:
             strat.is_active = False
             task.cancel()

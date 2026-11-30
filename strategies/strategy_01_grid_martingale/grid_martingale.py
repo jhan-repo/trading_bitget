@@ -12,6 +12,8 @@ import time
 import uuid
 from typing import Dict, Any, List, Optional
 
+from core.exchange.bitget_rest import StrategyOrderMissing
+from core.order.order_manager import NoPositionToClose
 from strategies.base_strategy import BaseStrategy
 from strategies.strategy_01_grid_martingale.basket_manager import BasketManager
 from strategies.strategy_01_grid_martingale.trend_detector import (
@@ -86,22 +88,6 @@ _GRID_RETRY_SEC = 0.5
 _GRID_MAKER_TIMEOUT_SEC = 2.0
 # 거래소 스탑 수정이 거절되면 틱마다 다시 두드리지 않는다.
 _STOP_RETRY_SEC = 1.0
-
-
-def _no_position_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return "22002" in text or "no position" in text
-
-
-def _failed_close_is_our_stop(status: str, had_stop: bool, no_position: bool) -> bool:
-    """스탑이 먼저 체결돼 시장가 청산이 빈 포지션을 닫으려 한 경우."""
-    kind = (status or "").strip().lower()
-    if kind == "filled":
-        return True
-    if kind in ("cancelled", "canceled", "pending"):
-        return False
-    # 주문 번호가 사라졌거나(25575) 조회가 unknown 인데 포지션도 없으면 스탑 체결로 본다.
-    return bool(had_stop and no_position)
 
 
 class GridMartingaleStrategy(BaseStrategy):
@@ -241,7 +227,6 @@ class GridMartingaleStrategy(BaseStrategy):
         self._entry_inflight: bool = False   # 첫 진입 주문 진행 중 (수량 반영 전 재시작 방지)
         self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
         self._pending_reentry: bool = False      # 청산 뒤 기준 시가 대비 포인트 이동을 기다리는 중
-        self._defer_flat_restart: bool = False   # 실패한 청산의 동기화가 재시작을 가로채지 않게
         self._reentry_candles: List[Dict[str, Any]] = []
         self._ensure_kline: Any = None
         self._last_fill_ts: float = 0.0
@@ -431,8 +416,8 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._cancel_resting(side)
             if stop_filled[side]:
                 self._forget_exchange_stop(side)
-            else:
-                await self._cancel_exchange_stop(side)
+            elif await self._cancel_exchange_stop(side) == "missing":
+                self._forget_exchange_stop(side)
             self._reset_side_book(side)
 
         price = self._last_ticker_price
@@ -463,8 +448,7 @@ class GridMartingaleStrategy(BaseStrategy):
 
         # 운영 중 Bitget 에서 외부 청산되면 사이클을 끝내고 대기로 전환
         if (became_flat and not self._awaiting_entry and not self._cycling
-                and not self._closing_side and not self._defer_flat_restart
-                and reason != "start"):
+                and not self._closing_side and reason != "start"):
             ours = stop_filled["long"] or stop_filled["short"]
             if ours:
                 net = self._basket.net_pnl if self._basket else 0.0
@@ -1496,7 +1480,8 @@ class GridMartingaleStrategy(BaseStrategy):
             if rest is None:
                 return
             if action == "cancel":
-                await self._cancel_exchange_stop(side)
+                if await self._cancel_exchange_stop(side) == "missing":
+                    self._forget_exchange_stop(side)
                 return
             if action == "place":
                 finder = getattr(rest, "find_position_stop", None)
@@ -1531,7 +1516,8 @@ class GridMartingaleStrategy(BaseStrategy):
                     "Strategy01",
                 )
                 if self._qty(side) <= 0:
-                    await self._cancel_exchange_stop(side)
+                    if await self._cancel_exchange_stop(side) == "missing":
+                        self._forget_exchange_stop(side)
                 return
             if action == "modify":
                 info = self._ex_stop.get(side) or {}
@@ -1589,28 +1575,79 @@ class GridMartingaleStrategy(BaseStrategy):
         if side in ("long", "short"):
             self._ex_stop[side] = self._blank_ex_stop()
 
-    async def _cancel_exchange_stop(self, side: str) -> bool:
+    async def _cancel_exchange_stop(self, side: str) -> str:
+        """cancelled | missing | failed | none.
+
+        25575(이미 없는 스탑)는 여기서 경고하지 않는다. 포지션이 남아 있을 때만 호출 측이 경고한다.
+        """
         info = dict(self._ex_stop.get(side) or {})
         oid = str(info.get("order_id") or "")
         coid = str(info.get("client_oid") or "")
         if not oid and not coid:
             self._forget_exchange_stop(side)
-            return True
+            return "none"
         rest = getattr(self, "_rest", None)
         cancel = getattr(rest, "cancel_position_stop", None) if rest is not None else None
         if cancel is None:
             self._forget_exchange_stop(side)
-            return True
-        ok = bool(await cancel(order_id=oid, client_oid=coid))
+            return "none"
+        try:
+            ok = bool(await cancel(order_id=oid, client_oid=coid))
+        except StrategyOrderMissing:
+            return "missing"
         if ok:
             self._forget_exchange_stop(side)
-        else:
-            self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
-        return ok
+            return "cancelled"
+        self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
+        return "failed"
 
     async def _cancel_exchange_stops(self) -> None:
         for side in ("long", "short"):
-            await self._cancel_exchange_stop(side)
+            if await self._cancel_exchange_stop(side) == "missing":
+                self._forget_exchange_stop(side)
+
+    async def _exchange_side_qty(self, side: str) -> Optional[float]:
+        """거래소에 남은 해당 방향 수량. 조회 실패는 None."""
+        rest = getattr(self, "_rest", None)
+        fetch = getattr(rest, "fetch_positions", None) if rest is not None else None
+        if fetch is None:
+            return None
+        try:
+            positions = await fetch(self.symbol)
+        except Exception:
+            return None
+        qty = 0.0
+        for row in positions or []:
+            if str(row.get("side") or "") == side:
+                qty += float(row.get("qty") or 0)
+        return qty
+
+    async def _finish_stop_already_closed(self, side: str) -> None:
+        """거래소 스탑이 이미 포지션을 닫았다. 실패로 남기지 않고 바스켓을 마감한다.
+
+        자동 재진입이 켜져 있으면 바로 시장가에 들어가지 않고, 기준 봉 시가 대비
+        포인트 대기로 넘긴다.
+        """
+        async_logger.info(
+            f"[{self.symbol}] {side} 거래소 스탑이 이미 청산함",
+            "Strategy01",
+        )
+        self._forget_exchange_stop(side)
+        self._closing_side = True
+        try:
+            await self._sync_positions(force=True)
+        finally:
+            self._closing_side = False
+        if (
+            self._tracker is not None
+            and self._tracker.is_flat
+            and not self._suppress_auto_cycle
+            and not self._cycling
+            and not self._awaiting_entry
+        ):
+            net = self._basket.net_pnl if self._basket else 0.0
+            result = "tp" if net >= 0 else "sl"
+            await self._execute_basket_close(result, restart=True)
 
     async def _exchange_stop_status(self, side: str) -> str:
         """filled | cancelled | pending | unknown | '' (주문 번호 없음·조회 실패)."""
@@ -1717,13 +1754,28 @@ class GridMartingaleStrategy(BaseStrategy):
         close_qty = round(close_qty, 8)
         if close_qty <= 0:
             return
+        # 스탑이 이미 체결됐으면 시장가를 또 넣지 않는다.
+        if await self._exchange_stop_was_filled(side):
+            await self._finish_stop_already_closed(side)
+            return
         # 우리 시장가 청산과 거래소 스탑이 다음 진입에 남지 않게 먼저 걷는다.
-        # 취소가 실패(이미 체결된 스탑)해도 상태를 먼저 봐 둔다.
-        had_stop = bool(str((self._ex_stop.get(side) or {}).get("order_id") or ""))
-        stop_status = await self._exchange_stop_status(side) if had_stop else ""
-        await self._cancel_exchange_stop(side)
+        # 25575 로 스탑 번호가 없으면, 포지션이 이미 없을 때만 '이미 청산함'으로 마감한다.
+        stop_state = await self._cancel_exchange_stop(side)
+        if stop_state == "missing":
+            ex_qty = await self._exchange_side_qty(side)
+            if ex_qty is not None and ex_qty <= 0:
+                await self._finish_stop_already_closed(side)
+                return
+            if ex_qty is not None and ex_qty > 0:
+                async_logger.warning(
+                    f"[{self.symbol}] {side} 포지션 스탑 취소 실패: "
+                    "주문 번호가 없는데 포지션이 남아 있습니다",
+                    "Strategy01",
+                )
+            self._forget_exchange_stop(side)
         # 체결 응답 전에 거래소 포지션이 먼저 0 이 된다. 그 사이 동기화가
         # 우리 청산을 외부 청산으로 보면 자동 재진입이 끊긴다.
+        follow_stop = False
         self._closing_side = True
         try:
             try:
@@ -1731,62 +1783,25 @@ class GridMartingaleStrategy(BaseStrategy):
                     order = await self._order_mgr.close_long(close_qty, None, use_maker=False)
                 else:
                     order = await self._order_mgr.close_short(close_qty, None, use_maker=False)
+            except NoPositionToClose:
+                ex_qty = await self._exchange_side_qty(side)
+                if ex_qty is not None and ex_qty > 0:
+                    msg = f"{side} 청산 주문 실패: 포지션이 남아 있는데 청산이 거절되었습니다"
+                    async_logger.error(f"[{self.symbol}] {msg}", "Strategy01")
+                    shared.set_error(msg)
+                    await self._sync_positions(force=True)
+                else:
+                    follow_stop = True
             except Exception as exc:
                 shared.set_error(f"{side} 청산 주문 실패: {exc}")
-                if stop_status != "filled":
-                    again = await self._exchange_stop_status(side)
-                    if again:
-                        stop_status = again
-                # 청산 주문이 거절된 채 _closing_side 가 켜져 있으면, 이미 비운
-                # 포지션의 스탑 체결 재시작이 영영 건너뛰어져 수량 0·대기 아님으로 멈춘다.
-                self._closing_side = False
-                self._defer_flat_restart = True
-                try:
-                    await self._sync_positions(force=True)
-                finally:
-                    self._defer_flat_restart = False
-                await self._recover_failed_close(
-                    side, exc, status=stop_status, had_stop=had_stop,
-                )
-                return
-            await self._commit(order)
+                # 같은 틱에서 계속 재시도하지 않도록 스탑 상태를 유지한 채 다음 봉에 재확인
+                await self._sync_positions(force=True)
+            else:
+                await self._commit(order)
         finally:
             self._closing_side = False
-
-    async def _recover_failed_close(
-        self,
-        side: str,
-        exc: BaseException,
-        *,
-        status: str,
-        had_stop: bool,
-    ) -> None:
-        """시장가 청산이 거절된 뒤 포지션이 이미 비었으면 대기 상태로 넘긴다.
-
-        거래소 스탑이 먼저 체결된 경우(22002, 스탑 주문 없음)는 포인트 재진입 대기로 간다.
-        우리 스탑이 아닌 청산은 매매 페이지 버튼으로 남긴다.
-        """
-        if self._suppress_auto_cycle or self._cycling:
-            return
-        if not self._tracker or not self._tracker.is_flat:
-            return
-        no_position = _no_position_error(exc)
-        if _failed_close_is_our_stop(status, had_stop, no_position):
-            net = self._basket.net_pnl if self._basket else 0.0
-            result = "tp" if net >= 0 else "sl"
-            async_logger.info(
-                f"[{self.symbol}] 거래소 스탑 체결로 포지션이 비었습니다 — "
-                f"바스켓 마감({result}) 후 재진입 규칙을 따릅니다",
-                "Strategy01",
-            )
-            await self._execute_basket_close(result, restart=True)
-            return
-        async_logger.warning(
-            f"[{self.symbol}] 청산 주문은 실패했지만 포지션이 비어 있습니다 ({exc}) "
-            "— 외부 청산으로 보고 자동 재진입하지 않습니다",
-            "Strategy01",
-        )
-        await self._execute_basket_close("manual", restart=False)
+        if follow_stop:
+            await self._finish_stop_already_closed(side)
 
     # ── 그리드 로직 ───────────────────────────────────────────────────────────
 
