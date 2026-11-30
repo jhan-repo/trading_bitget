@@ -42,7 +42,13 @@ from strategies.strategy_01_grid_martingale.resting_add import (
     price_through,
 )
 from core.exchange.bitget_ws_trade import OrderOutcomeUnknown
-from core.exchange.order_norm import has_fill, is_bot_order, is_terminal
+from core.exchange.order_norm import (
+    derive_sides,
+    execution_price,
+    has_fill,
+    is_bot_order,
+    is_terminal,
+)
 from core.order.order_manager import OrderManager
 from core.order.virtual_grid import VirtualGrid
 from core.order.position_tracker import PositionTracker
@@ -762,8 +768,22 @@ class GridMartingaleStrategy(BaseStrategy):
             return  # 수동 주문 등은 무시 (포지션은 거래소 동기화가 반영)
         if not is_terminal(order):
             return
+        info = order.get("info") if isinstance(order.get("info"), dict) else {}
+        raw_trade = str(info.get("tradeSide") or "").lower()
+        if raw_trade not in ("open", "close"):
+            raw_trade = ""
+        raw_hold = str(info.get("posSide") or info.get("holdSide") or order.get("hold_side") or "").lower()
+        if raw_hold not in ("long", "short"):
+            raw_hold = ""
         try:
-            confirmed = await self._order_mgr.confirm(order_id)
+            # 기본값으로 박힌 open 을 힌트로 넘기면 헤지 청산(sell+long)이 덮인다.
+            # tradeSide 가 원문에 있을 때만 힌트로 쓰고, 나머지는 clientOid 장부가 정한다.
+            confirmed = await self._order_mgr.confirm(
+                order_id,
+                hold_side=raw_hold,
+                trade_side=raw_trade,
+                client_oid=str(order.get("client_oid") or ""),
+            )
         except Exception as exc:
             async_logger.error(f"주문 {order_id} 확인 실패: {exc}", "Strategy01")
             return
@@ -806,24 +826,86 @@ class GridMartingaleStrategy(BaseStrategy):
         finally:
             self._commit_depth -= 1
 
+    def _sides_for_fill(self, order: Dict[str, Any]) -> tuple[str, str]:
+        """보낸 주문의 open/close 가 조회 결과의 기본값(open)보다 우선한다.
+
+        UTA 주문 조회에는 tradeSide 가 없고 reduceOnly 도 NO 라, 롱 청산(sell+long)이
+        open 으로 들어오는 경우가 있다.
+        """
+        oid = str(order.get("order_id") or "")
+        coid = str(order.get("client_oid") or "")
+        mgr = self._order_mgr
+        known = None
+        if mgr is not None:
+            known = getattr(mgr, "_meta", {}).get(oid)
+            if not known and coid:
+                known = getattr(mgr, "_by_client", {}).get(coid)
+        if known and known[0] in ("long", "short") and known[1] in ("open", "close"):
+            return known[0], known[1]
+        info = order.get("info") if isinstance(order.get("info"), dict) else {}
+        raw = str(info.get("tradeSide") or "").lower()
+        trade = str(order.get("trade_side") or "")
+        if raw in ("open", "close"):
+            hinted = raw
+        elif trade == "close":
+            hinted = "close"
+        else:
+            hinted = ""
+        hold = str(order.get("hold_side") or "")
+        if hold not in ("long", "short"):
+            hold = ""
+        return derive_sides(order, hold, hinted)
+
+    def _resolve_fill_price(self, order: Dict[str, Any]) -> tuple[float, bool]:
+        """(체결가, 현재가로 임시 반영했는지).
+
+        거래소 평균가가 있으면 그걸 쓴다. 없으면 마지막 체결가·마크를 임시로 쓰고,
+        이후 포지션 동기화가 거래소 평균으로 고친다. 0 은 평단에 넣지 않는다.
+        """
+        price = execution_price(order)
+        if price > 0:
+            return price, False
+        limit_px = float(order.get("price") or 0)
+        if limit_px > 0 and str(order.get("order_type") or "").lower() == "limit":
+            return limit_px, False
+        st = shared.get_state()
+        ref = self._last_ticker_price or float(st.mark_price or 0) or float(st.last_price or 0)
+        if ref > 0:
+            return ref, True
+        return 0.0, True
+
     async def _apply_fill(self, order: Dict[str, Any]) -> None:
         order_id = str(order.get("order_id") or "")
         if not self._tracker or not self._order_mgr:
             return
 
-        trade_side = order.get("trade_side", "")
-        hold_side = order.get("hold_side", "")
+        hold_side, trade_side = self._sides_for_fill(order)
         is_maker = bool(order.get("is_maker", False))
         fee = float(order.get("fee", 0) or 0)
         qty = float(order.get("cum_exec_qty") or 0)
-        price = float(order.get("avg_price") or order.get("price") or 0)
+        price, provisional = self._resolve_fill_price(order)
         if qty <= 0:
             return
+        order = {
+            **order,
+            "hold_side": hold_side,
+            "trade_side": trade_side,
+            "avg_price": price,
+        }
 
         self._last_fill_ts = time.time()
         for side, pid in self._pending.items():
             if pid and pid == order_id:
                 self._pending[side] = ""
+
+        if price <= 0 and trade_side != "close":
+            async_logger.warning(
+                f"[{self.symbol}] 체결 {hold_side.upper()} {trade_side} qty={qty} "
+                f"체결가·현재가가 없어 평단에 넣지 않습니다. 포지션 조회로 맞춥니다. id={order_id}",
+                "Strategy01",
+            )
+            self._spawn(self._delayed_sync())
+            return
 
         if trade_side == "close":
             self._book_close(hold_side, qty, price, fee, is_maker)
@@ -840,8 +922,10 @@ class GridMartingaleStrategy(BaseStrategy):
                 self._long_open_fee += fee
             elif hold_side == "short":
                 self._short_open_fee += fee
-        if trade_side == "open" and hold_side in ("long", "short") and price > 0:
-            if self._pending_kind.get(hold_side) == "chase":
+        if trade_side == "open" and hold_side in ("long", "short"):
+            # 거래소 체결가가 있을 때만 추격 기준을 올린다. 현재가로 임시 반영한 값은
+            # 포지션 동기화 뒤 본전(even-break)으로 다시 잡는다.
+            if price > 0 and not provisional and self._pending_kind.get(hold_side) == "chase":
                 self._chase_anchor[hold_side] = price
             self._pending_kind[hold_side] = ""
             self._resting[hold_side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": "filled"}
@@ -851,9 +935,10 @@ class GridMartingaleStrategy(BaseStrategy):
 
         await self._order_mgr.record(order)
 
+        price_note = " (거래소 체결가 없음 — 현재가로 임시 반영, 동기화 때 교정)" if provisional else ""
         async_logger.info(
             f"[{self.symbol}] 체결 {hold_side.upper()} {trade_side} qty={qty} "
-            f"avg={price} fee={fee:.6f} {'maker' if is_maker else 'taker'} id={order_id}",
+            f"avg={price} fee={fee:.6f} {'maker' if is_maker else 'taker'}{price_note} id={order_id}",
             "Strategy01",
         )
 
@@ -1419,11 +1504,15 @@ class GridMartingaleStrategy(BaseStrategy):
             adverse_allowed=adv_ok,
             adverse_level=level,
             adverse_qty=qty,
-            adverse_through=price_through(side, level, price, st.bid_price, st.ask_price),
+            adverse_through=price_through(
+                side, level, price, st.bid_price, st.ask_price, kind="adverse",
+            ),
             chase_allowed=ch_ok,
             chase_level=ch_level,
             chase_qty=ch_qty,
-            chase_through=price_through(side, ch_level, price, st.bid_price, st.ask_price),
+            chase_through=price_through(
+                side, ch_level, price, st.bid_price, st.ask_price, kind="chase",
+            ),
             has_resting=has,
             resting_kind=str(resting.get("kind") or ""),
             resting_price=float(resting.get("price") or 0.0),

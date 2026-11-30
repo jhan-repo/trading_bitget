@@ -49,7 +49,11 @@ class PositionTracker:
         lp = by_side.get("long")
         if lp:
             self.long_qty = lp["qty"]
-            self.long_avg_price = lp["avg_price"]
+            ex_avg = float(lp.get("avg_price") or 0)
+            if ex_avg > 0:
+                self.long_avg_price = ex_avg
+            elif self.long_qty <= 0:
+                self.long_avg_price = 0.0
             self.long_liq_price = lp["liq_price"]
             self.long_margin = lp["margin"]
             if self.long_entries == 0:
@@ -64,7 +68,11 @@ class PositionTracker:
         sp = by_side.get("short")
         if sp:
             self.short_qty = sp["qty"]
-            self.short_avg_price = sp["avg_price"]
+            ex_avg = float(sp.get("avg_price") or 0)
+            if ex_avg > 0:
+                self.short_avg_price = ex_avg
+            elif self.short_qty <= 0:
+                self.short_avg_price = 0.0
             self.short_liq_price = sp["liq_price"]
             self.short_margin = sp["margin"]
             if self.short_entries == 0:
@@ -84,9 +92,12 @@ class PositionTracker:
         """주문 체결 시 포지션 평균가 업데이트 (체결된 수량만 반영)"""
         side = order.get("hold_side", "")
         trade_side = order.get("trade_side", "open")
-        price = float(order.get("avg_price") or order.get("price") or 0)
+        # 시장가 주문의 price 는 0 인 경우가 많다. 0 을 평균에 섞으면 평단이 0 쪽으로 끌린다.
+        price = float(order.get("avg_price") or 0)
         qty = float(order.get("cum_exec_qty") or 0)
         if qty <= 0:
+            return
+        if price <= 0 and trade_side != "close":
             return
 
         if side == "long":

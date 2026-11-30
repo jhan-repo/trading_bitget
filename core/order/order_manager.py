@@ -48,6 +48,8 @@ class OrderManager:
 
         # 이 봇이 낸 주문 → (hold_side, trade_side). WS 이벤트 필터·방향 복원용
         self._meta: Dict[str, Tuple[str, str]] = {}
+        # 접수 ACK 전에 체결 푸시가 올 수 있어, 보내기 전에 clientOid 로 방향을 기억한다.
+        self._by_client: Dict[str, Tuple[str, str]] = {}
 
         # 수수료 집계 (거래소가 알려준 값의 합)
         self.total_fee: float = 0.0
@@ -93,8 +95,19 @@ class OrderManager:
                 results[key] = None
         return results
 
-    async def confirm(self, order_id: str) -> Dict[str, Any]:
-        """주문 최종 상태·체결·수수료를 REST 로 확인 (WS 이벤트 처리용)."""
+    async def confirm(self, order_id: str, hold_side: str = "", trade_side: str = "",
+                      client_oid: str = "") -> Dict[str, Any]:
+        """주문 최종 상태·체결·수수료를 REST 로 확인 (WS 이벤트 처리용).
+
+        order_id 가 장부에 없어도, 보내기 전에 적어 둔 clientOid 의 open/close 를 유지한다.
+        """
+        known = self._meta.get(order_id)
+        if not known and client_oid:
+            known = self._by_client.get(str(client_oid))
+        if known and known[0] in ("long", "short") and known[1] in ("open", "close"):
+            self._meta[order_id] = known
+        elif hold_side in ("long", "short") and trade_side in ("open", "close"):
+            self._meta[order_id] = (hold_side, trade_side)
         return await self._settle(order_id, wait_terminal=False)
 
     async def cancel(self, order_id: str) -> bool:
@@ -123,6 +136,8 @@ class OrderManager:
                      qty: float, price: Optional[float],
                      use_maker: bool) -> Dict[str, Any]:
         client_oid = f"{BOT_CLIENT_PREFIX}{uuid.uuid4().hex[:12]}"
+        # ACK 를 기다리는 동안 체결 푸시가 먼저 올 수 있다. 방향을 먼저 적는다.
+        self._by_client[client_oid] = (hold_side, trade_side)
         order_type = "limit" if (use_maker and price is not None) else "market"
         tif = "post_only" if order_type == "limit" else "gtc"
 
