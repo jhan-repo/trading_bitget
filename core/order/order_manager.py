@@ -33,6 +33,16 @@ def _is_insufficient_margin(exc: BaseException) -> bool:
     return "25203" in msg or "insufficient margin" in msg.lower()
 
 
+class NoPositionToClose(Exception):
+    """청산 주문이 22002 로 거절됨. 포지션이 이미 없는 경우라 여기서는 오류로 남기지 않는다."""
+
+
+def _is_no_position(exc: BaseException) -> bool:
+    code = str(getattr(exc, "code", "") or "")
+    text = str(exc)
+    return code == "22002" or "22002" in text or "No position to close" in text
+
+
 def _is_order_not_found(exc: BaseException) -> bool:
     if isinstance(exc, OrderNotFound):
         return True
@@ -90,6 +100,8 @@ class OrderManager:
                 continue
             try:
                 results[key] = await fn(qty, use_maker=False)
+            except NoPositionToClose:
+                results[key] = None
             except Exception as exc:
                 async_logger.error(f"[{self.symbol}] {key} 시장가 청산 실패: {exc}", "OrderManager")
                 results[key] = None
@@ -153,7 +165,11 @@ class OrderManager:
                 trade_side=trade_side,
                 client_oid=client_oid,
             )
+        except NoPositionToClose:
+            raise
         except Exception as exc:
+            if trade_side == "close" and _is_no_position(exc):
+                raise NoPositionToClose(str(exc)) from exc
             async_logger.error(
                 f"[{self.symbol}] 주문 거부/오류 {hold_side} {trade_side} "
                 f"{order_type} qty={qty} price={price}: {exc}", "OrderManager",

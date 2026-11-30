@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 import pytest
 
 from core.data import database as db
-from core.exchange.bitget_rest import BitgetRest
+from core.exchange.bitget_rest import BitgetRest, StrategyOrderMissing
 from core.order.position_tracker import PositionTracker
 from strategies.strategy_01_grid_martingale import grid_martingale as gm
 from strategies.strategy_01_grid_martingale.grid_martingale import GridMartingaleStrategy
@@ -154,6 +154,8 @@ class StopRest(FakeRest):
         self.cancelled: list = []
         self.stop_status = "pending"
         self.order_cancels: list = []
+        self.cancel_missing = False
+        self.reject_close = ""  # "" | "flat" | "open"
 
     async def cancel_order(self, order_id: str, symbol: str) -> bool:
         self.order_cancels.append(order_id)
@@ -178,7 +180,23 @@ class StopRest(FakeRest):
 
     async def cancel_position_stop(self, order_id: str = "", client_oid: str = "") -> bool:
         self.cancelled.append({"order_id": order_id, "client_oid": client_oid})
+        if self.cancel_missing:
+            raise StrategyOrderMissing(
+                'bitget {"code":"25575","msg":"strategy ID could not be found"}'
+            )
         return True
+
+    async def place_order(self, symbol, side, order_type, qty, price=None, tif="gtc",
+                          hold_side="long", trade_side="open", reduce_only=False,
+                          client_oid=None):
+        if self.reject_close and trade_side == "close":
+            if self.reject_close == "flat":
+                self.pos[hold_side] = [0.0, 0.0]
+            raise RuntimeError("bitget 22002 No position to close")
+        return await super().place_order(
+            symbol, side, order_type, qty, price, tif,
+            hold_side, trade_side, reduce_only, client_oid,
+        )
 
     async def find_position_stop(self, symbol: str, hold_side: str) -> Optional[Dict[str, Any]]:
         return None
@@ -416,3 +434,164 @@ def test_registered_stop_does_not_increase_position() -> None:
     })
     assert t.short_qty == 0
     assert t.long_qty == 0
+
+
+def test_cancel_missing_strategy_does_not_warn(monkeypatch) -> None:
+    rest, _ex = _rest()
+
+    class _CancelEx(_StopEx):
+        async def privateUtaPostV3TradeCancelStrategyOrder(self, body: Dict[str, Any]) -> Dict[str, Any]:
+            raise RuntimeError(
+                'bitget {"code":"25575","msg":"Failed to stop the strategy because the corresponding strategy ID could not be found"}'
+            )
+
+    rest._exchange = _CancelEx(round_up=True)  # type: ignore[assignment]
+    warnings: list = []
+    monkeypatch.setattr(BitgetRest, "_warn", lambda self, msg: warnings.append(msg))
+    with pytest.raises(StrategyOrderMissing):
+        asyncio.run(rest.cancel_position_stop(order_id="sl1"))
+    assert warnings == []
+
+
+def _capture_logs(monkeypatch):
+    infos: list = []
+    warns: list = []
+    errors: list = []
+    monkeypatch.setattr(gm.async_logger, "info", lambda msg, module="": infos.append(msg))
+    monkeypatch.setattr(gm.async_logger, "warning", lambda msg, module="": warns.append(msg))
+    monkeypatch.setattr(gm.async_logger, "error", lambda msg, module="": errors.append(msg))
+    return infos, warns, errors
+
+
+def test_stop_already_closed_is_info_and_finishes_the_basket(env, monkeypatch) -> None:
+    """스탑이 먼저 청산하면 25575 를 실패로 남기지 않고 바스켓을 마감한다."""
+    infos, warns, errors = _capture_logs(monkeypatch)
+
+    async def scenario() -> None:
+        await db.init(str(env / "already.db"))
+        rest = StopRest()
+        rest.price = 59401.6
+        rest.pos["long"] = [0.0017, 59287.5]
+        strat = GridMartingaleStrategy(_armed_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            strat._remember_exchange_stop(
+                "long", "sl-long", "tb_sllong", 59415.81, 0.0017, 59287.5, 59346.87,
+            )
+            rest.cancel_missing = True
+            rest.pos["long"] = [0.0, 0.0]
+            shared.update_state(auto_reentry=False, last_error="")
+            before = len(rest.calls)
+            await strat._close_side("long", 0.0017, 59401.6)
+            await _quiet(strat)
+            closes = [c for c in rest.calls[before:] if c["trade"] == "close"]
+            assert closes == []
+            assert any("long 거래소 스탑이 이미 청산함" in m for m in infos)
+            assert not any("취소 실패" in m or "주문 거부" in m for m in warns + errors)
+            assert shared.get_state().last_error == ""
+            assert strat._awaiting_entry
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_missing_stop_keeps_warning_when_position_remains(env, monkeypatch) -> None:
+    infos, warns, errors = _capture_logs(monkeypatch)
+
+    async def scenario() -> None:
+        await db.init(str(env / "remains.db"))
+        rest = StopRest()
+        rest.price = 59401.6
+        rest.pos["long"] = [0.0017, 59287.5]
+        strat = GridMartingaleStrategy(_armed_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            strat._remember_exchange_stop(
+                "long", "sl-long", "tb_sllong", 59415.81, 0.0017, 59287.5, 59346.87,
+            )
+            rest.cancel_missing = True
+            shared.update_state(last_error="")
+            await strat._close_side("long", 0.0017, 59401.6)
+            await _quiet(strat)
+            assert any("포지션이 남아 있습니다" in m for m in warns)
+            assert any(c["trade"] == "close" and c["hold"] == "long" for c in rest.calls)
+            assert shared.get_state().last_error == ""
+            assert not any("주문 거부" in m for m in errors)
+            assert not any("이미 청산함" in m for m in infos)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_no_position_close_is_info_when_flat(env, monkeypatch) -> None:
+    infos, warns, errors = _capture_logs(monkeypatch)
+
+    async def scenario() -> None:
+        await db.init(str(env / "nopos.db"))
+        rest = StopRest()
+        rest.price = 59401.6
+        rest.pos["long"] = [0.0017, 59287.5]
+        strat = GridMartingaleStrategy(_armed_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            strat._remember_exchange_stop(
+                "long", "sl-long", "tb_sllong", 59415.81, 0.0017, 59287.5, 59346.87,
+            )
+            rest.reject_close = "flat"
+            shared.update_state(auto_reentry=False, last_error="")
+            await strat._close_side("long", 0.0017, 59401.6)
+            await _quiet(strat)
+            assert any("long 거래소 스탑이 이미 청산함" in m for m in infos)
+            assert not any("주문 거부" in m or "청산 주문 실패" in m for m in errors)
+            assert shared.get_state().last_error == ""
+            assert strat._awaiting_entry
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_no_position_close_stays_error_when_position_remains(env, monkeypatch) -> None:
+    _infos, _warns, errors = _capture_logs(monkeypatch)
+
+    async def scenario() -> None:
+        await db.init(str(env / "still.db"))
+        rest = StopRest()
+        rest.price = 59401.6
+        rest.pos["long"] = [0.0017, 59287.5]
+        strat = GridMartingaleStrategy(_armed_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.long_qty > 0)
+            strat._remember_exchange_stop(
+                "long", "sl-long", "tb_sllong", 59415.81, 0.0017, 59287.5, 59346.87,
+            )
+            rest.reject_close = "open"
+            shared.update_state(last_error="")
+            await strat._close_side("long", 0.0017, 59401.6)
+            await _quiet(strat)
+            assert shared.get_state().last_error
+            assert "포지션이 남아 있는데" in shared.get_state().last_error
+            assert any("포지션이 남아 있는데" in m for m in errors)
+            assert not any("주문 거부" in m for m in errors)
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())

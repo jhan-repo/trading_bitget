@@ -31,6 +31,15 @@ _SKEW_WARN_MS = 5_000
 _log = logging.getLogger("bitget")
 
 
+class StrategyOrderMissing(Exception):
+    """취소할 포지션 스탑 번호가 이미 없다 (25575). 경고는 호출 측이 포지션을 보고 결정한다."""
+
+
+def _strategy_order_missing(exc: BaseException) -> bool:
+    text = str(exc)
+    return "25575" in text or "strategy ID could not be found" in text
+
+
 class BitgetRest:
     def __init__(self, api_key: str, secret: str, passphrase: str,
                  demo: bool = False, margin_mode: str = "isolated"):
@@ -740,9 +749,15 @@ class BitgetRest:
             body["clientOid"] = client_oid
         try:
             res = await post(body)
+            if isinstance(res, dict) and str(res.get("code") or "") == "25575":
+                raise StrategyOrderMissing(str(res))
             self._check_strategy(res, "포지션 스탑 취소")
             return True
+        except StrategyOrderMissing:
+            raise
         except Exception as exc:
+            if _strategy_order_missing(exc):
+                raise StrategyOrderMissing(str(exc)) from exc
             self._warn(f"포지션 스탑 취소 실패: {exc}")
             return False
 

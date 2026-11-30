@@ -12,6 +12,8 @@ import time
 import uuid
 from typing import Dict, Any, List, Optional
 
+from core.exchange.bitget_rest import StrategyOrderMissing
+from core.order.order_manager import NoPositionToClose
 from strategies.base_strategy import BaseStrategy
 from strategies.strategy_01_grid_martingale.basket_manager import BasketManager
 from strategies.strategy_01_grid_martingale.trend_detector import (
@@ -396,8 +398,8 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._cancel_resting(side)
             if stop_filled[side]:
                 self._forget_exchange_stop(side)
-            else:
-                await self._cancel_exchange_stop(side)
+            elif await self._cancel_exchange_stop(side) == "missing":
+                self._forget_exchange_stop(side)
             self._reset_side_book(side)
 
         price = self._last_ticker_price
@@ -1375,7 +1377,8 @@ class GridMartingaleStrategy(BaseStrategy):
             if rest is None:
                 return
             if action == "cancel":
-                await self._cancel_exchange_stop(side)
+                if await self._cancel_exchange_stop(side) == "missing":
+                    self._forget_exchange_stop(side)
                 return
             if action == "place":
                 finder = getattr(rest, "find_position_stop", None)
@@ -1410,7 +1413,8 @@ class GridMartingaleStrategy(BaseStrategy):
                     "Strategy01",
                 )
                 if self._qty(side) <= 0:
-                    await self._cancel_exchange_stop(side)
+                    if await self._cancel_exchange_stop(side) == "missing":
+                        self._forget_exchange_stop(side)
                 return
             if action == "modify":
                 info = self._ex_stop.get(side) or {}
@@ -1468,28 +1472,75 @@ class GridMartingaleStrategy(BaseStrategy):
         if side in ("long", "short"):
             self._ex_stop[side] = self._blank_ex_stop()
 
-    async def _cancel_exchange_stop(self, side: str) -> bool:
+    async def _cancel_exchange_stop(self, side: str) -> str:
+        """cancelled | missing | failed | none.
+
+        25575(이미 없는 스탑)는 여기서 경고하지 않는다. 포지션이 남아 있을 때만 호출 측이 경고한다.
+        """
         info = dict(self._ex_stop.get(side) or {})
         oid = str(info.get("order_id") or "")
         coid = str(info.get("client_oid") or "")
         if not oid and not coid:
             self._forget_exchange_stop(side)
-            return True
+            return "none"
         rest = getattr(self, "_rest", None)
         cancel = getattr(rest, "cancel_position_stop", None) if rest is not None else None
         if cancel is None:
             self._forget_exchange_stop(side)
-            return True
-        ok = bool(await cancel(order_id=oid, client_oid=coid))
+            return "none"
+        try:
+            ok = bool(await cancel(order_id=oid, client_oid=coid))
+        except StrategyOrderMissing:
+            return "missing"
         if ok:
             self._forget_exchange_stop(side)
-        else:
-            self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
-        return ok
+            return "cancelled"
+        self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
+        return "failed"
 
     async def _cancel_exchange_stops(self) -> None:
         for side in ("long", "short"):
-            await self._cancel_exchange_stop(side)
+            if await self._cancel_exchange_stop(side) == "missing":
+                self._forget_exchange_stop(side)
+
+    async def _exchange_side_qty(self, side: str) -> Optional[float]:
+        """거래소에 남은 해당 방향 수량. 조회 실패는 None."""
+        rest = getattr(self, "_rest", None)
+        fetch = getattr(rest, "fetch_positions", None) if rest is not None else None
+        if fetch is None:
+            return None
+        try:
+            positions = await fetch(self.symbol)
+        except Exception:
+            return None
+        qty = 0.0
+        for row in positions or []:
+            if str(row.get("side") or "") == side:
+                qty += float(row.get("qty") or 0)
+        return qty
+
+    async def _finish_stop_already_closed(self, side: str) -> None:
+        """거래소 스탑이 이미 포지션을 닫았다. 실패로 남기지 않고 바스켓을 마감한다."""
+        async_logger.info(
+            f"[{self.symbol}] {side} 거래소 스탑이 이미 청산함",
+            "Strategy01",
+        )
+        self._forget_exchange_stop(side)
+        self._closing_side = True
+        try:
+            await self._sync_positions(force=True)
+        finally:
+            self._closing_side = False
+        if (
+            self._tracker is not None
+            and self._tracker.is_flat
+            and not self._suppress_auto_cycle
+            and not self._cycling
+            and not self._awaiting_entry
+        ):
+            net = self._basket.net_pnl if self._basket else 0.0
+            result = "tp" if net >= 0 else "sl"
+            await self._execute_basket_close(result, restart=True)
 
     async def _exchange_stop_was_filled(self, side: str) -> bool:
         info = self._ex_stop.get(side) or {}
@@ -1576,10 +1627,27 @@ class GridMartingaleStrategy(BaseStrategy):
         close_qty = round(close_qty, 8)
         if close_qty <= 0:
             return
+        # 스탑이 이미 체결됐으면 시장가를 또 넣지 않는다.
+        if await self._exchange_stop_was_filled(side):
+            await self._finish_stop_already_closed(side)
+            return
         # 우리 시장가 청산과 거래소 스탑이 다음 진입에 남지 않게 먼저 걷는다.
-        await self._cancel_exchange_stop(side)
+        stop_state = await self._cancel_exchange_stop(side)
+        if stop_state == "missing":
+            ex_qty = await self._exchange_side_qty(side)
+            if ex_qty is not None and ex_qty <= 0:
+                await self._finish_stop_already_closed(side)
+                return
+            if ex_qty is not None and ex_qty > 0:
+                async_logger.warning(
+                    f"[{self.symbol}] {side} 포지션 스탑 취소 실패: "
+                    "주문 번호가 없는데 포지션이 남아 있습니다",
+                    "Strategy01",
+                )
+            self._forget_exchange_stop(side)
         # 체결 응답 전에 거래소 포지션이 먼저 0 이 된다. 그 사이 동기화가
         # 우리 청산을 외부 청산으로 보면 자동 재진입이 끊긴다.
+        follow_stop = False
         self._closing_side = True
         try:
             try:
@@ -1587,14 +1655,25 @@ class GridMartingaleStrategy(BaseStrategy):
                     order = await self._order_mgr.close_long(close_qty, None, use_maker=False)
                 else:
                     order = await self._order_mgr.close_short(close_qty, None, use_maker=False)
+            except NoPositionToClose:
+                ex_qty = await self._exchange_side_qty(side)
+                if ex_qty is not None and ex_qty > 0:
+                    msg = f"{side} 청산 주문 실패: 포지션이 남아 있는데 청산이 거절되었습니다"
+                    async_logger.error(f"[{self.symbol}] {msg}", "Strategy01")
+                    shared.set_error(msg)
+                    await self._sync_positions(force=True)
+                else:
+                    follow_stop = True
             except Exception as exc:
                 shared.set_error(f"{side} 청산 주문 실패: {exc}")
                 # 같은 틱에서 계속 재시도하지 않도록 스탑 상태를 유지한 채 다음 봉에 재확인
                 await self._sync_positions(force=True)
-                return
-            await self._commit(order)
+            else:
+                await self._commit(order)
         finally:
             self._closing_side = False
+        if follow_stop:
+            await self._finish_stop_already_closed(side)
 
     # ── 그리드 로직 ───────────────────────────────────────────────────────────
 
