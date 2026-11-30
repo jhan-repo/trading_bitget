@@ -353,14 +353,21 @@ def decide(view: CycleView) -> Decision:
 
     # 2/3·3/4: 양쪽이 열려 있고 앞선 쪽 스탑에 닿으면 늦은 쪽만 전량.
     # 같은 스탑으로 앞선 쪽까지 바로 닫지 않는다 (consumed).
+    # 비중 이동 승자가 없어도, 지금 손익이 더 나은 쪽을 앞선 쪽으로 본다.
+    # 그 쪽(이익)을 늦은 쪽으로 닫지 않는다.
     lead_hit = _leader_trail_hit(view, winner if both else "")
     if both and lead_hit:
-        return Decision(
-            action="close_laggard", phase="ride" if net_with else "scale",
-            action_side=loser if loser else _other(pw),
-            reason="스탑 잠금 — 늦은 쪽 전량, 앞선 쪽은 유지",
-            **base,
-        )
+        lead = winner if winner in ("long", "short") else pw
+        laggard = loser if loser in ("long", "short") else _other(lead)
+        if _laggard_is_winner(view, laggard, lead):
+            laggard = ""
+        if laggard in ("long", "short") and lead in ("long", "short"):
+            return Decision(
+                action="close_laggard", phase="ride" if net_with else "scale",
+                action_side=laggard,
+                reason="스탑 잠금 — 늦은 쪽 전량, 앞선 쪽은 유지",
+                **{**base, "winner": lead, "loser": laggard},
+            )
     solo = _solo_trail(view)
     if solo and not both:
         return Decision(
@@ -422,6 +429,22 @@ def preview(view: CycleView) -> Decision:
     비중 이동 체제가 켜져 있어도, 미리 계산한 가격에 닿기 전에는 scale 이 아니다.
     """
     return decide(view)
+
+
+def _side_net(view: CycleView, side: str) -> float:
+    if side == "long":
+        return view.long_net
+    if side == "short":
+        return view.short_net
+    return 0.0
+
+
+def _laggard_is_winner(view: CycleView, laggard: str, lead: str) -> bool:
+    """닫으려는 쪽이 오히려 이익이면 앞선 쪽을 늦은 쪽으로 착각한 것이다."""
+    if laggard not in ("long", "short") or lead not in ("long", "short"):
+        return False
+    lag_net = _side_net(view, laggard)
+    return lag_net > 0 and lag_net > _side_net(view, lead)
 
 
 def _other(side: str) -> str:

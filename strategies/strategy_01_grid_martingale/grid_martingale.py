@@ -146,6 +146,12 @@ class GridMartingaleStrategy(BaseStrategy):
         self._seen_order_ids: set[str] = set()
         self._leader: str = ""
         self._under_bars = {"long": 0, "short": 0}
+        # 방향별 첫 체결 시각(ms). 이 시각이 들어 있는 방향봉은 본전 이탈로 세지 않는다.
+        self._opened_ms = {"long": 0, "short": 0}
+        # 거래소가 거절·취소한 post_only 가격. 같은 가격을 틱마다 다시 걸지 않는다.
+        self._rejected_limit = {"long": 0.0, "short": 0.0}
+        # 스탑 도달 로그를 같은 스탑에서 한 번만 남긴다.
+        self._stop_logged = {"long": 0.0, "short": 0.0}
         self._scale_level: float = 0.0
         self._scale_winner: str = ""
         self._trail_hit = {"long": False, "short": False}
@@ -221,6 +227,9 @@ class GridMartingaleStrategy(BaseStrategy):
         self._lock_ratio[side] = 0.0
         self._chase_anchor[side] = 0.0
         self._under_bars[side] = 0
+        self._opened_ms[side] = 0
+        self._rejected_limit[side] = 0.0
+        self._stop_logged[side] = 0.0
         self._pending_kind[side] = ""
         self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
 
@@ -396,6 +405,12 @@ class GridMartingaleStrategy(BaseStrategy):
         sides = [p["side"] for p in positions if p.get("side") in ("long", "short")]
         self.initial_direction = "long" if "long" in sides else "short"
         self._leader = self.initial_direction
+        # 인수 시점의 방향봉은 진입 봉이다. 그 종가를 본전 이탈로 세지 않는다.
+        now_ms = int(time.time() * 1000)
+        if self._tracker.long_qty > 0 and self._opened_ms.get("long", 0) <= 0:
+            self._opened_ms["long"] = now_ms
+        if self._tracker.short_qty > 0 and self._opened_ms.get("short", 0) <= 0:
+            self._opened_ms["short"] = now_ms
         primary_qty = (
             self._tracker.long_qty if self.initial_direction == "long"
             else self._tracker.short_qty
@@ -807,7 +822,12 @@ class GridMartingaleStrategy(BaseStrategy):
         oid = str(order.get("order_id") or "")
         for side, pid in self._pending.items():
             if pid and pid == oid:
+                px = float(self._resting[side].get("price") or 0)
+                if px > 0:
+                    self._rejected_limit[side] = px
                 self._pending[side] = ""
+                self._pending_kind[side] = ""
+                self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
         async_logger.warning(
             f"[{self.symbol}] 주문 {oid} 미체결 종료 status={order.get('status')} "
             f"{order.get('hold_side')} {order.get('trade_side')}",
@@ -923,12 +943,16 @@ class GridMartingaleStrategy(BaseStrategy):
             elif hold_side == "short":
                 self._short_open_fee += fee
         if trade_side == "open" and hold_side in ("long", "short"):
+            # 첫 체결이 들어 있는 방향봉은 본전 이탈로 세지 않는다.
+            if self._opened_ms.get(hold_side, 0) <= 0:
+                self._opened_ms[hold_side] = int(time.time() * 1000)
             # 거래소 체결가가 있을 때만 추격 기준을 올린다. 현재가로 임시 반영한 값은
             # 포지션 동기화 뒤 본전(even-break)으로 다시 잡는다.
             if price > 0 and not provisional and self._pending_kind.get(hold_side) == "chase":
                 self._chase_anchor[hold_side] = price
             self._pending_kind[hold_side] = ""
             self._resting[hold_side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": "filled"}
+            self._rejected_limit[hold_side] = 0.0
 
         if self._basket and trade_side == "open":
             self._basket.record_fill(hold_side, 0.0, fee, is_maker)
@@ -1034,7 +1058,7 @@ class GridMartingaleStrategy(BaseStrategy):
             return
         close = float(last.get("close") or 0)
         if close > 0:
-            self._update_under_bars(close)
+            self._update_under_bars(close, int(last.get("ts") or 0))
         st = shared.get_state()
         self._trend_detector.update_exposure(st.long_margin - st.short_margin)
         stage = self._trend_detector.detect()
@@ -1147,11 +1171,17 @@ class GridMartingaleStrategy(BaseStrategy):
                 "Strategy01",
             )
         if hit and self._trail_hit[side]:
-            async_logger.info(
-                f"[{self.symbol}] {side} 스탑 도달 가격={price:.4f} 스탑={stop:.4f} "
-                f"(청산은 이 틱의 비중 판단에서)",
-                "Strategy01",
-            )
+            # 같은 스탑에 머무는 동안은 한 줄만. 틱마다 같은 도달을 찍지 않는다.
+            logged = self._stop_logged.get(side, 0.0)
+            if logged <= 0 or abs(logged - stop) > max(abs(stop) * 1e-8, 1e-8):
+                self._stop_logged[side] = stop
+                async_logger.info(
+                    f"[{self.symbol}] {side} 스탑 도달 가격={price:.4f} 스탑={stop:.4f} "
+                    f"(청산은 이 틱의 비중 판단에서)",
+                    "Strategy01",
+                )
+        elif not self._trail_hit[side]:
+            self._stop_logged[side] = 0.0
 
     async def _force_close_side(self, side: str) -> None:
         """대시보드 강제청산 — 해당 방향 미체결 취소 후 전량 시장가 청산.
@@ -1445,11 +1475,64 @@ class GridMartingaleStrategy(BaseStrategy):
             return
         self._scale_level = price * (1.0 + dist) if winner == "long" else price * (1.0 - dist)
 
-    def _update_under_bars(self, close: float) -> None:
-        """방향봉 종가가 본전 밖이면 카운트. 안으로 돌아오면 0. 틱으로는 세지 않는다."""
+    def _arm_initial_scale(self, winner: str, loser: str, price: float) -> None:
+        """비중 이동의 첫 가격. 본전 밖 종가만으로 바로 옮기지 않는다.
+
+        진 쪽 본전(수수료 포함)에서 이긴 쪽 간격 한 칸 더 불리해져야 한다.
+        롱이 진 쪽이면 본전 아래 한 칸, 숏이 진 쪽이면 본전 위 한 칸.
+        """
+        if winner not in ("long", "short") or price <= 0:
+            return
+        dist = price_distance(self.winner_add_interval, self.leverage)
+        anchor = self._even_break_of(loser) if loser in ("long", "short") else 0.0
+        if anchor <= 0:
+            anchor = price
+        self._scale_winner = winner
+        if dist <= 0:
+            self._scale_level = 0.0
+            return
+        if winner == "long":
+            self._scale_level = anchor * (1.0 + dist)
+        else:
+            self._scale_level = anchor * (1.0 - dist)
+
+    @staticmethod
+    def _tf_ms(interval: str) -> int:
+        text = (interval or "").strip()
+        if len(text) < 2:
+            return 0
+        unit = text[-1].upper()
+        try:
+            val = int(text[:-1])
+        except ValueError:
+            return 0
+        if val <= 0:
+            return 0
+        return val * {"M": 60_000, "H": 3_600_000, "D": 86_400_000}.get(unit, 0)
+
+    def _bar_is_entry_bar(self, side: str, bar_open_ms: int) -> bool:
+        """진입 시각이 들어 있는 봉, 그리고 진입 전에 이미 닫힌 봉."""
+        opened = int(self._opened_ms.get(side, 0) or 0)
+        if opened <= 0 or bar_open_ms <= 0:
+            return False
+        dur = self._tf_ms(self.direction_tf)
+        if dur <= 0:
+            return bar_open_ms <= opened
+        bar_end = bar_open_ms + dur
+        if bar_end <= opened:
+            return True
+        return bar_open_ms <= opened < bar_end
+
+    def _update_under_bars(self, close: float, bar_open_ms: int = 0) -> None:
+        """방향봉 종가가 본전 밖이면 카운트. 안으로 돌아오면 0. 틱으로는 세지 않는다.
+
+        진입이 들어 있는 봉(체결 직후 같은 종가)은 세지 않는다.
+        """
         for side in ("long", "short"):
             if self._qty(side) <= 0 or close <= 0:
                 self._under_bars[side] = 0
+                continue
+            if self._bar_is_entry_bar(side, bar_open_ms):
                 continue
             eb = self._even_break_of(side)
             if eb <= 0:
@@ -1517,6 +1600,10 @@ class GridMartingaleStrategy(BaseStrategy):
             resting_kind=str(resting.get("kind") or ""),
             resting_price=float(resting.get("price") or 0.0),
             resting_qty=float(resting.get("qty") or 0.0),
+            side=side,
+            last=price,
+            bid=float(st.bid_price or 0.0),
+            ask=float(st.ask_price or 0.0),
         )
 
     async def _on_price(self, price: float, unrealized: float) -> None:
@@ -1529,8 +1616,7 @@ class GridMartingaleStrategy(BaseStrategy):
         pre_d = decide(pre)
         if pre_d.shift_active and pre_d.winner:
             if self._scale_winner != pre_d.winner or self._scale_level <= 0:
-                self._scale_winner = pre_d.winner
-                self._scale_level = price
+                self._arm_initial_scale(pre_d.winner, pre_d.loser, price)
         else:
             self._scale_level = 0.0
             self._scale_winner = ""
@@ -1552,8 +1638,16 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._execute_basket_close("tp" if restart else "sl", restart=restart)
             return
         if decision.action == "close_laggard" and decision.loser in ("long", "short"):
-            if decision.winner in ("long", "short"):
-                self._trail_consumed[decision.winner] = self._stop_of(decision.winner)
+            leader = decision.winner if decision.winner in ("long", "short") else ""
+            lag_net = self._net_of(decision.loser, price)
+            lead_net = self._net_of(leader, price) if leader else 0.0
+            # 이익이 더 큰 쪽은 늦은 쪽이 아니다. 스탑이 닿아도 그 쪽은 닫지 않는다.
+            if leader and lag_net > 0 and lag_net > lead_net:
+                return
+            if leader:
+                self._trail_consumed[leader] = self._stop_of(leader)
+                self._trail_hit[leader] = False
+                self._leader = leader
             await self._close_side(decision.loser, self._qty(decision.loser), price)
             return
         if decision.action == "trail_close" and decision.action_side in ("long", "short"):
@@ -1615,6 +1709,12 @@ class GridMartingaleStrategy(BaseStrategy):
         finally:
             self._suppress_auto_cycle = False
 
+    def _limit_blocked(self, side: str, level: float) -> bool:
+        blocked = float(self._rejected_limit.get(side, 0.0) or 0.0)
+        if blocked <= 0 or level <= 0:
+            return False
+        return abs(blocked - level) <= max(abs(level), abs(blocked)) * 1e-6 + 1e-8
+
     def _sync_resting_from(self, price: float, decision: Decision) -> None:
         if not self._tracker or self._cycling or self._awaiting_entry:
             return
@@ -1630,6 +1730,11 @@ class GridMartingaleStrategy(BaseStrategy):
             )
             self._note_resting_status(side, plan)
             if plan.action in ("none", "keep"):
+                continue
+            if plan.action == "market":
+                self._rejected_limit[side] = 0.0
+            elif plan.action in ("place", "replace") and self._limit_blocked(side, plan.level):
+                # 같은 post_only 가 이미 거절됐다. 취소 루프로 다시 걸지 않는다.
                 continue
             if self._grid_busy[side]:
                 continue
@@ -1704,6 +1809,10 @@ class GridMartingaleStrategy(BaseStrategy):
                         "price": plan.level, "qty": plan.qty,
                         "kind": plan.kind, "status": "미체결 지정가",
                     }
+                    self._rejected_limit[side] = 0.0
+                else:
+                    # 접수 직후 취소·거절. 이 가격은 다시 지정가로 넣지 않는다.
+                    self._rejected_limit[side] = plan.level
         except Exception as exc:
             msg = f"[{self.symbol}] {side} 추가 주문 오류: {exc}"
             async_logger.error(msg, "Strategy01")
