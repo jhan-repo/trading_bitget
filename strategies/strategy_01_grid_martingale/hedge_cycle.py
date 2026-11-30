@@ -1,0 +1,531 @@
+"""
+양매매 비중 이동 — 순수 판단.
+
+가격이 한쪽으로 가면 양쪽을 청산하지 않는다.
+진 쪽 수량을 줄이고 이긴 쪽 수량을 늘려, 순수량(롱−숏)이
+이긴 쪽 부호가 되게 한다.
+
+basket_sl 은 그 전환이 아직 안 됐을 때의 마지막 백스톱이다.
+(체결 지연, 갭, 이미 불린 진 쪽). 숫자 한도는 낮추지 않는다.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+
+# 역방향 마틴게일(진 쪽에 물타기)은 합산 손실이 바스켓 손절의 이 비율에
+# 닿으면 멈춘다. 전량 청산 한도(basket_sl, max_loss_pct)는 그대로다.
+LOSER_ADD_BRAKE = 0.5
+
+_QTY_EPS = 1e-12
+
+
+@dataclass(frozen=True)
+class CycleView:
+    """한 시점의 장부. 전략이 채우고 decide/preview 가 읽기만 한다."""
+
+    price: float = 0.0
+    long_qty: float = 0.0
+    short_qty: float = 0.0
+    long_entries: int = 0
+    short_entries: int = 0
+    long_margin: float = 0.0
+    short_margin: float = 0.0
+    long_net: float = 0.0          # 지금 청산하면 롱 순손익
+    short_net: float = 0.0
+    under_long: int = 0            # 본전 아래로 마감한 방향봉 수
+    under_short: int = 0
+    confirm_bars: int = 3
+    stage: str = "none"            # none / warning / confirmed / final
+    trend: str = "neutral"         # bullish / bearish / neutral
+    partial_close_ratio: float = 0.5
+    max_entries: int = 8
+    chase_adds: bool = True
+    adverse_martingale: bool = True
+    trail_blocks_reverse: bool = False
+    long_trail_hit: bool = False
+    short_trail_hit: bool = False
+    long_trail_consumed: bool = False   # 이 스탑으로 이미 늦은 쪽을 닫음
+    short_trail_consumed: bool = False
+    long_chase_hit: bool = False
+    short_chase_hit: bool = False
+    long_adverse_hit: bool = False
+    short_adverse_hit: bool = False
+    combined_pnl: float = 0.0
+    investment: float = 0.0
+    basket_sl: float = 0.0
+    basket_tp: float = 0.0
+    max_loss_pct: float = 0.0
+    winner_add_margin: float = 0.0
+    paused: bool = False
+    use_long: bool = True
+    use_short: bool = True
+    scale_hit: bool = False          # 틱 가격이 미리 계산한 비중 이동 가격에 닿음
+    reversal_blocked: bool = False
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str = "wait"
+    winner: str = ""
+    loser: str = ""
+    action_side: str = ""
+    reduce_loser: bool = False
+    add_winner: bool = False
+    net_qty: float = 0.0
+    net_side: str = "flat"
+    net_with_winner: bool = False
+    shift_active: bool = False
+    phase: str = "flat"
+    flatten_cause: str = ""
+    reason: str = ""
+
+    def label_ko(self) -> str:
+        if self.action == "scale" and self.reduce_loser and not self.add_winner:
+            return "진 쪽만 축소 (순수량은 이미 이긴 쪽)"
+        if self.action == "scale" and self.add_winner and not self.reduce_loser:
+            return "이긴 쪽 진입"
+        return _ACTION_KO.get(self.action, self.action)
+
+
+_ACTION_KO = {
+    "wait": "대기",
+    "pullback": "눌림목 — 추가·반대진입 없음",
+    "chase_add": "이긴 쪽 추격 추가",
+    "adverse_add": "역방향 마틴게일 추가",
+    "scale": "진 쪽 축소 / 이긴 쪽 추가",
+    "close_laggard": "늦은 쪽 전량 청산, 앞선 쪽 유지",
+    "trail_close": "이익 잠금 청산",
+    "flatten": "백스톱 전량 청산",
+}
+
+
+def price_distance(interval: float, leverage: int) -> float:
+    """계좌 손익 간격 → 가격 거리. 0.06 / 10배 = 0.6%."""
+    lev = max(1, int(leverage))
+    if interval <= 0:
+        return 0.0
+    return float(interval) / lev
+
+
+def chase_price(side: str, anchor: float, interval: float, leverage: int) -> float:
+    """본전(또는 마지막 추격가)에서 가격 간격만큼 더 유리한 다음 추격 가격.
+
+    본전을 넘는 순간에는 넣지 않는다. 한 칸 더 가야 추가한다.
+    """
+    dist = price_distance(interval, leverage)
+    if anchor <= 0 or dist <= 0 or side not in ("long", "short"):
+        return 0.0
+    if side == "long":
+        return anchor * (1.0 + dist)
+    return anchor * (1.0 - dist)
+
+
+def adverse_price(side: str, avg: float, interval: float, leverage: int) -> float:
+    """불리한 방향 마틴게일 가격 (가상 그리드와 같은 식)."""
+    dist = price_distance(interval, leverage)
+    if avg <= 0 or dist <= 0 or side not in ("long", "short"):
+        return 0.0
+    if side == "long":
+        return avg * (1.0 - dist)
+    return avg * (1.0 + dist)
+
+
+def lock_label(ratio: float) -> str:
+    """잠금 비율을 2/3·3/4 로 보여 준다. 그 외는 퍼센트."""
+    if ratio <= 0:
+        return "-"
+    if abs(ratio - 0.75) <= 0.02:
+        return "3/4"
+    if abs(ratio - (2.0 / 3.0)) <= 0.02:
+        return "2/3"
+    return f"{ratio * 100:.0f}%"
+
+
+def investment_loss_pct(combined_pnl: float, investment: float) -> float:
+    if investment <= 0 or combined_pnl >= 0:
+        return 0.0
+    return (-combined_pnl) / investment
+
+
+def _loss(combined: float) -> float:
+    return -combined if combined < 0 else 0.0
+
+
+def _side_of(qty_diff: float) -> str:
+    if qty_diff > _QTY_EPS:
+        return "long"
+    if qty_diff < -_QTY_EPS:
+        return "short"
+    return "flat"
+
+
+def _with(net: float, side: str) -> bool:
+    if side == "long":
+        return net > _QTY_EPS
+    if side == "short":
+        return net < -_QTY_EPS
+    return False
+
+
+def _qty(view: CycleView, side: str) -> float:
+    return view.long_qty if side == "long" else view.short_qty
+
+
+def _entries(view: CycleView, side: str) -> int:
+    return view.long_entries if side == "long" else view.short_entries
+
+
+def _enabled(view: CycleView, side: str) -> bool:
+    return view.use_long if side == "long" else view.use_short
+
+
+def _margin_of(view: CycleView, side: str) -> float:
+    reported = view.long_margin if side == "long" else view.short_margin
+    if reported > 0:
+        return reported
+    qty = _qty(view, side)
+    if qty > 0 and view.price > 0:
+        return qty * view.price / 10.0  # 레버리지를 모르면 보수적으로 쓰지 않음 — 호출측이 채운다
+    return 0.0
+
+
+def combined_margin(view: CycleView) -> float:
+    return max(0.0, view.long_margin) + max(0.0, view.short_margin)
+
+
+def margin_allows(view: CycleView) -> bool:
+    """신규 이긴 쪽 증거금까지 합쳐 투자금을 넘지 않는지.
+
+    투자금은 이 사이클에 쓰기로 한 증거금 한도다 (기본 100 USDT).
+    줄이는 주문은 여기서 막지 않는다.
+    """
+    extra = view.winner_add_margin
+    if extra <= 0 or view.investment <= 0:
+        return True
+    return combined_margin(view) + extra <= view.investment + 1e-9
+
+
+def price_winner(view: CycleView) -> str:
+    """지금 가격에서 손익이 더 나은 쪽. 포지션이 하나뿐이고 손실이면 반대편."""
+    long_open = view.long_qty > _QTY_EPS
+    short_open = view.short_qty > _QTY_EPS
+    if long_open and short_open:
+        return "long" if view.long_net >= view.short_net else "short"
+    if long_open:
+        return "long" if view.long_net >= 0 else "short"
+    if short_open:
+        return "short" if view.short_net >= 0 else "long"
+    return ""
+
+
+def shift_pair(view: CycleView) -> tuple[str, str, bool]:
+    """(이긴 쪽, 진 쪽, 비중 이동 중).
+
+    이동이 시작되는 조건 (둘 중 하나, 틱 한 번이 아님):
+    - 방향봉 스윙 이탈 후 confirm_bars 회복 실패 (stage=final)
+    - 그 방향이 본전(수수료·펀딩) 밖으로 confirm_bars 개 마감
+    trail_blocks_reverse 가 켜져 있으면 이동 자체를 하지 않는다.
+    """
+    if view.trail_blocks_reverse:
+        return "", "", False
+    bars = max(1, int(view.confirm_bars))
+    long_under = view.long_qty > _QTY_EPS and view.under_long >= bars
+    short_under = view.short_qty > _QTY_EPS and view.under_short >= bars
+    winner = ""
+    loser = ""
+    if view.stage == "final" and view.trend == "bullish":
+        winner, loser = "short", "long"
+    elif view.stage == "final" and view.trend == "bearish":
+        winner, loser = "long", "short"
+    elif long_under and not short_under:
+        winner, loser = "short", "long"
+    elif short_under and not long_under:
+        winner, loser = "long", "short"
+    elif long_under and short_under:
+        if view.long_net <= view.short_net:
+            winner, loser = "short", "long"
+        else:
+            winner, loser = "long", "short"
+    active = bool(winner) and (view.long_qty > _QTY_EPS or view.short_qty > _QTY_EPS)
+    return winner, loser, active
+
+
+def _flatten_cause(view: CycleView, both_open: bool, net_with_price: bool) -> str:
+    """전량 청산 사유. 빈 문자열이면 청산하지 않는다.
+
+    max_loss_pct 는 투자금 기준이며 항상 적용한다 (설정값을 느슨하게 보지 않음).
+    basket_sl 은 양쪽이 열려 있고 순수량이 이미 이긴 쪽일 때는 적용하지 않는다.
+    한쪽만 있거나, 순수량이 아직 진 쪽에 남아 있으면 적용한다.
+    """
+    if view.investment <= 0:
+        return ""
+    loss = _loss(view.combined_pnl)
+    if view.max_loss_pct > 0 and loss >= view.investment * view.max_loss_pct - 1e-9:
+        return "max_loss"
+    if view.basket_tp > 0 and view.combined_pnl >= view.investment * view.basket_tp - 1e-9:
+        return "tp"
+    if view.basket_sl > 0 and loss >= view.investment * view.basket_sl - 1e-9:
+        if both_open and net_with_price:
+            return ""
+        return "basket_sl"
+    return ""
+
+
+def adverse_allowed(view: CycleView, side: str, shift_active: bool) -> bool:
+    """진 쪽 물타기 금지·눌림·한도·손실 브레이크를 한 곳에서 본다."""
+    return _adverse_ok(view, side, shift_active)
+
+
+def chase_allowed(
+    view: CycleView, side: str, winner: str, shift_active: bool, net_with: bool,
+) -> bool:
+    return _chase_ok(view, side, winner, shift_active, net_with)
+
+
+def _adverse_ok(view: CycleView, side: str, shift_active: bool) -> bool:
+    if shift_active or not view.adverse_martingale or view.paused:
+        return False
+    if view.stage in ("warning", "confirmed", "final"):
+        return False
+    if not _enabled(view, side):
+        return False
+    if _entries(view, side) >= view.max_entries:
+        return False
+    if view.basket_sl > 0 and view.investment > 0:
+        if _loss(view.combined_pnl) >= view.investment * view.basket_sl * LOSER_ADD_BRAKE:
+            return False
+    return True
+
+
+def _chase_ok(view: CycleView, side: str, winner: str, shift_active: bool, net_with: bool) -> bool:
+    if not view.chase_adds or view.paused:
+        return False
+    if view.stage in ("warning", "confirmed"):
+        return False
+    if shift_active and not net_with:
+        return False
+    if shift_active and side != winner:
+        return False
+    if not _enabled(view, side):
+        return False
+    if _qty(view, side) <= _QTY_EPS:
+        return False
+    if _entries(view, side) >= view.max_entries:
+        return False
+    if not margin_allows(view):
+        return False
+    return True
+
+
+def decide(view: CycleView) -> Decision:
+    """지금 할 일 하나. 전량 청산이 출구 청산보다 앞선다."""
+    net = view.long_qty - view.short_qty
+    side = _side_of(net)
+    winner, loser, shift = shift_pair(view)
+    pw = price_winner(view)
+    effective = winner or pw
+    net_with = _with(net, effective) if effective else False
+    both = view.long_qty > _QTY_EPS and view.short_qty > _QTY_EPS
+    net_with_price = _with(net, pw) if pw else False
+
+    base = dict(
+        winner=winner,
+        loser=loser,
+        net_qty=net,
+        net_side=side,
+        net_with_winner=net_with,
+        shift_active=shift,
+    )
+
+    if view.long_qty <= _QTY_EPS and view.short_qty <= _QTY_EPS:
+        return Decision(action="wait", phase="flat", reason="포지션 없음", **{
+            **base, "winner": "", "loser": "", "shift_active": False, "net_with_winner": False,
+        })
+
+    cause = _flatten_cause(view, both, net_with_price)
+    if cause:
+        return Decision(
+            action="flatten", phase="flatten", flatten_cause=cause,
+            reason=_flatten_reason(cause), **base,
+        )
+
+    # 2/3·3/4: 양쪽이 열려 있고 앞선 쪽 스탑에 닿으면 늦은 쪽만 전량.
+    # 같은 스탑으로 앞선 쪽까지 바로 닫지 않는다 (consumed).
+    lead_hit = _leader_trail_hit(view, winner if both else "")
+    if both and lead_hit:
+        return Decision(
+            action="close_laggard", phase="ride" if net_with else "scale",
+            action_side=loser if loser else _other(pw),
+            reason="스탑 잠금 — 늦은 쪽 전량, 앞선 쪽은 유지",
+            **base,
+        )
+    solo = _solo_trail(view)
+    if solo and not both:
+        return Decision(
+            action="trail_close", phase="lead", action_side=solo,
+            reason="한쪽만 보유 — 이익 잠금 청산",
+            **base,
+        )
+
+    if shift and view.scale_hit and loser:
+        reduce = _qty(view, loser) > _QTY_EPS
+        # 순수량이 넘어가기 전까지만 이긴 쪽을 더한다.
+        # 넘어간 뒤에는 진 쪽 잔량만 줄인다 (추격 추가는 chase 가 담당).
+        add = (
+            not net_with
+            and not view.paused
+            and not view.reversal_blocked
+            and _enabled(view, winner)
+            and _entries(view, winner) < view.max_entries
+            and margin_allows(view)
+        )
+        if view.paused:
+            add = False
+        if reduce or add:
+            phase = "scale" if not net_with else "ride"
+            return Decision(
+                action="scale", phase=phase, action_side=winner,
+                reduce_loser=reduce, add_winner=add,
+                reason="비중 이동", **base,
+            )
+
+    if view.stage in ("warning", "confirmed") and not shift:
+        return Decision(
+            action="pullback", phase="pullback",
+            reason="눌림목 — 스윙 확정 전", **base,
+        )
+
+    for side_name, hit in (("long", view.long_chase_hit), ("short", view.short_chase_hit)):
+        if hit and _chase_ok(view, side_name, winner, shift, net_with):
+            return Decision(
+                action="chase_add", phase="ride" if shift else "lead",
+                action_side=side_name,
+                reason="본전 이후 한 간격 추격", **base,
+            )
+
+    for side_name, hit in (("long", view.long_adverse_hit), ("short", view.short_adverse_hit)):
+        if hit and _adverse_ok(view, side_name, shift):
+            return Decision(
+                action="adverse_add", phase="lead", action_side=side_name,
+                reason="눌림 확정 전 역방향 마틴게일", **base,
+            )
+
+    phase = "ride" if shift and net_with else ("scale" if shift else "lead")
+    return Decision(action="wait", phase=phase, reason="조건 없음", **base)
+
+
+def preview(view: CycleView) -> Decision:
+    """화면용. 주문은 틱에서 나가므로 판단과 같다.
+
+    비중 이동 체제가 켜져 있어도, 미리 계산한 가격에 닿기 전에는 scale 이 아니다.
+    """
+    return decide(view)
+
+
+def _other(side: str) -> str:
+    if side == "long":
+        return "short"
+    if side == "short":
+        return "long"
+    return ""
+
+
+def _leader_trail_hit(view: CycleView, winner: str) -> bool:
+    """앞선 쪽의 스탑이 닿았고, 그 스탑으로 늦은 쪽을 아직 안 닫았을 때."""
+    if winner == "long":
+        return view.long_trail_hit and not view.long_trail_consumed
+    if winner == "short":
+        return view.short_trail_hit and not view.short_trail_consumed
+    # 이동 승자가 없으면 이익 중인 쪽의 스탑을 쓴다
+    pw = price_winner(view)
+    if pw == "long" and view.long_net > 0:
+        return view.long_trail_hit and not view.long_trail_consumed
+    if pw == "short" and view.short_net > 0:
+        return view.short_trail_hit and not view.short_trail_consumed
+    return False
+
+
+def _solo_trail(view: CycleView) -> str:
+    if view.long_qty > _QTY_EPS and view.short_qty <= _QTY_EPS:
+        if view.long_trail_hit and not view.long_trail_consumed:
+            return "long"
+    if view.short_qty > _QTY_EPS and view.long_qty <= _QTY_EPS:
+        if view.short_trail_hit and not view.short_trail_consumed:
+            return "short"
+    return ""
+
+
+def _flatten_reason(cause: str) -> str:
+    if cause == "tp":
+        return "바스켓 익절"
+    if cause == "max_loss":
+        return "투자금 대비 최대 손실"
+    if cause == "basket_sl":
+        return "순수량 전환 전 바스켓 손절"
+    return cause
+
+
+def parse_knobs(raw: Optional[dict]) -> dict:
+    """매매 페이지·명령으로 들어온 전략 값. 타입만 맞춘다.
+
+    한도를 코드에서 더 느슨한 기본값으로 바꾸지 않는다.
+    """
+    src = raw or {}
+    out: dict = {}
+
+    def _f(key: str, lo: float, hi: float) -> None:
+        if key not in src or src[key] is None or src[key] == "":
+            return
+        try:
+            v = float(src[key])
+        except (TypeError, ValueError):
+            return
+        out[key] = min(hi, max(lo, v))
+
+    def _i(key: str, lo: int, hi: int) -> None:
+        if key not in src or src[key] is None or src[key] == "":
+            return
+        try:
+            v = int(float(src[key]))
+        except (TypeError, ValueError):
+            return
+        out[key] = min(hi, max(lo, v))
+
+    def _b(key: str) -> None:
+        if key not in src:
+            return
+        v = src[key]
+        if isinstance(v, str):
+            out[key] = v.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            out[key] = bool(v)
+
+    _f("base_interval", 0.001, 0.5)
+    _f("winner_add_interval", 0.001, 0.5)
+    _f("expand_ratio", 1.0, 5.0)
+    _i("expand_start", 1, 99)
+    _b("expand_interval")
+    _f("lot_multiplier", 1.0, 10.0)
+    _i("max_entries_per_side", 1, 99)
+    _f("basket_tp", 0.001, 1.0)
+    _f("basket_sl", 0.0, 1.0)
+    _f("partial_close_ratio", 0.05, 1.0)
+    _i("confirm_bars", 1, 20)
+    _i("exposure_drop_count", 1, 20)
+    _i("swing_lookback", 2, 50)
+    _f("trail_keep_small", 0.01, 0.99)
+    _f("trail_keep_large", 0.01, 0.99)
+    _f("trail_large_profit_pct", 0.0, 1.0)
+    _f("trail_activate_pct", 0.0, 1.0)
+    _f("max_loss_pct", 0.01, 1.0)
+    _f("investment_usdt", 1.0, 1_000_000.0)
+    _b("profit_trail")
+    _b("chase_adds")
+    _b("adverse_martingale")
+    _b("trail_blocks_reverse")
+    _b("use_long")
+    _b("use_short")
+    _b("stop_reverse_on_trend")
+    return out

@@ -254,9 +254,11 @@ with tab3:
         lot_mult = st.number_input("랏 배수 (마틴게일)",
                                     value=float(g.get("lot_multiplier", 1.2)),
                                     step=0.1, min_value=1.0)
-        base_int = st.number_input("추가 진입 간격 (%)",
+        base_int = st.number_input("추가 진입 간격 (계좌 손실 %)",
                                     value=float(g.get("base_interval", 0.06)) * 100,
-                                    step=0.5, min_value=0.1) / 100
+                                    step=0.5, min_value=0.1,
+                                    help="6 = base_interval 0.06. 10배면 가격 0.6%. "
+                                         "0.6을 넣으면 간격이 10배 좁아집니다. 불리한 쪽 추가에만 쓰입니다.") / 100
         basket_tp = st.number_input("바스켓 익절 목표 (%)",
                                      value=float(g.get("basket_tp", 0.05)) * 100,
                                      step=0.5, min_value=0.1) / 100
@@ -320,6 +322,7 @@ with tab3:
 
     if st.button("그리드 파라미터 저장"):
         cfg["grid"] = {
+            **(cfg.get("grid") or {}),
             "initial_lot": initial_lot, "lot_multiplier": lot_mult,
             "first_entry_usdt": first_entry_usdt,
             "base_interval": base_int, "basket_tp": basket_tp,

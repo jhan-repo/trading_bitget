@@ -36,6 +36,18 @@ def _defaults() -> dict:
         "margin_mode": mm,
         "investment_usdt": float(t.get("investment_usdt") or 100.0),
         "first_entry_usdt": float((cfg.get("grid") or {}).get("first_entry_usdt") or 0.0),
+        "base_interval": float((cfg.get("grid") or {}).get("base_interval") or 0.06),
+        "winner_add_interval": float((cfg.get("grid") or {}).get("winner_add_interval") or 0.06),
+        "expand_interval": bool((cfg.get("grid") or {}).get("expand_interval", True)),
+        "expand_start": int((cfg.get("grid") or {}).get("expand_start") or 6),
+        "expand_ratio": float((cfg.get("grid") or {}).get("expand_ratio") or 1.1),
+        "lot_multiplier": float((cfg.get("grid") or {}).get("lot_multiplier") or 1.2),
+        "max_entries": int((cfg.get("grid") or {}).get("max_entries_per_side") or 8),
+        "basket_tp": float((cfg.get("grid") or {}).get("basket_tp") or 0.05),
+        "basket_sl": float((cfg.get("grid") or {}).get("basket_sl") or 0.15),
+        "confirm_bars": int((cfg.get("trend") or {}).get("confirm_bars") or 3),
+        "partial_close_ratio": float((cfg.get("trend") or {}).get("partial_close_ratio") or 0.5),
+        "max_loss_pct": float((cfg.get("risk") or {}).get("max_loss_pct") or 0.30),
     }
 
 
@@ -47,7 +59,8 @@ def _ccxt(symbol: str) -> str:
 
 
 def _save_trading(symbol: str, instrument: str, leverage: int,
-                  margin_mode: str, investment: float, markets: list) -> str:
+                  margin_mode: str, investment: float, markets: list,
+                  strategy: dict | None = None) -> str:
     """저장에 성공하면 빈 문자열, 실패하면 사유를 반환한다."""
     from utils.exchange_env import env_label
 
@@ -71,8 +84,60 @@ def _save_trading(symbol: str, instrument: str, leverage: int,
     trading.pop("initial_direction", None)
     trading.pop("paper_mode", None)
     cfg["trading"] = trading
+    if strategy:
+        grid = dict(cfg.get("grid") or {})
+        trend = dict(cfg.get("trend") or {})
+        risk = dict(cfg.get("risk") or {})
+        for key in (
+            "base_interval", "winner_add_interval", "lot_multiplier",
+            "max_entries_per_side", "expand_interval", "expand_start", "expand_ratio",
+            "basket_tp", "basket_sl",
+        ):
+            if key in strategy:
+                grid[key] = strategy[key]
+        for key in ("confirm_bars", "partial_close_ratio"):
+            if key in strategy:
+                trend[key] = strategy[key]
+        if "max_loss_pct" in strategy:
+            risk["max_loss_pct"] = strategy["max_loss_pct"]
+        cfg["grid"] = grid
+        cfg["trend"] = trend
+        cfg["risk"] = risk
     inst.save_settings(PROFILE, cfg)
     return ""
+
+
+def _strategy_from_state() -> dict:
+    """화면 값 → 엔진이 읽는 소수 비율. 가격 % 로 입력해도 base_interval 로 저장한다."""
+    from strategies.strategy_01_grid_martingale.grid_interval import account_interval
+
+    lev = max(1, int(st.session_state.get("trade_leverage") or 10))
+    unit = str(st.session_state.get("trade_interval_unit") or "account")
+    if unit == "price":
+        typed = float(st.session_state.get("trade_interval_price_pct") or 0.6)
+        base = account_interval(typed / 100.0, lev)
+    else:
+        base = float(st.session_state.get("trade_interval_account_pct") or 6.0) / 100.0
+    return {
+        "base_interval": base,
+        "winner_add_interval": float(st.session_state.get("trade_winner_interval_pct") or 6.0) / 100.0,
+        "lot_multiplier": float(st.session_state.get("trade_lot_mult") or 1.2),
+        "max_entries_per_side": int(st.session_state.get("trade_max_entries") or 8),
+        "expand_interval": bool(st.session_state.get("trade_expand_on", True)),
+        "expand_start": int(st.session_state.get("trade_expand_start") or 6),
+        "expand_ratio": float(st.session_state.get("trade_expand_ratio") or 1.1),
+        "basket_tp": float(st.session_state.get("trade_basket_tp_pct") or 5.0) / 100.0,
+        "basket_sl": float(st.session_state.get("trade_basket_sl_pct") or 15.0) / 100.0,
+        "confirm_bars": int(st.session_state.get("trade_confirm_bars") or 3),
+        "partial_close_ratio": float(st.session_state.get("trade_partial_pct") or 50.0) / 100.0,
+        "max_loss_pct": float(st.session_state.get("trade_max_loss_pct") or 30.0) / 100.0,
+    }
+
+
+def _push_strategy(strategy: dict) -> None:
+    import json
+    from ui.state import update_state
+    update_state(cmd_apply_strategy=json.dumps(strategy, ensure_ascii=False))
 
 
 @st.cache_data(ttl=600, show_spinner="Bitget 종목 목록 불러오는 중...")
@@ -204,18 +269,198 @@ _amount = st.number_input(
          "추가 진입은 설정 → 그리드·마틴게일의 랏 배수만큼 커집니다.",
 )
 
+st.subheader("추가 진입 간격 (그리드 간격)")
+st.caption(
+    "저장 단위는 계좌 미실현 손실 % (`base_interval`) 입니다. "
+    f"지금 레버리지 {int(_leverage)}배에서 계좌 손실 N% = 가격 N/{int(_leverage)}%. "
+    "예: 6% ÷ 10배 = 가격 0.6%. "
+    "이 간격은 **불리한 쪽(물린 쪽) 마틴게일 추가**에만 쓰입니다. "
+    "이긴 쪽 추격·비중 이동은 아래 '이긴 쪽 간격'입니다. "
+    "Bitget 테이커 기본 0.06%/편이라 시장가 왕복 0.12%는, 10배·간격 0.06(가격 0.6%) 한 칸의 상당 부분입니다."
+)
+_interval_unit = st.radio(
+    "간격 입력 단위",
+    ["account", "price"],
+    horizontal=True,
+    format_func=lambda x: "계좌 손실 %" if x == "account" else "가격 %",
+    key="trade_interval_unit",
+)
+if "trade_interval_account_pct" not in st.session_state:
+    st.session_state["trade_interval_account_pct"] = float(_D["base_interval"]) * 100.0
+if "trade_interval_price_pct" not in st.session_state:
+    st.session_state["trade_interval_price_pct"] = (
+        float(_D["base_interval"]) / max(1, int(_leverage)) * 100.0
+    )
+if _interval_unit == "price":
+    st.number_input(
+        "그리드 간격 (가격 %)",
+        min_value=0.01, max_value=20.0, step=0.05, format="%.3f",
+        key="trade_interval_price_pct",
+        help="가격이 평균가에서 이만큼 불리해지면 추가합니다. 저장할 때는 레버리지를 곱해 계좌 %로 넣습니다.",
+    )
+else:
+    st.number_input(
+        "그리드 간격 (계좌 손실 %)",
+        min_value=0.1, max_value=50.0, step=0.5, format="%.2f",
+        key="trade_interval_account_pct",
+        help="6 을 넣으면 base_interval 0.06 입니다. 0.6 을 넣으면 가격 간격이 10배 더 좁아집니다.",
+    )
+_preview = _strategy_from_state()
+_px = _preview["base_interval"] / max(1, int(_leverage)) * 100.0
+st.caption(
+    f"저장될 base_interval = {_preview['base_interval']:.4f} "
+    f"(계좌 {_preview['base_interval']*100:.2f}% = 가격 {_px:.3f}%)."
+)
+
+with st.expander("확대·이긴 쪽 간격·손절 (그리드 간격과 별개)", expanded=False):
+    if "trade_expand_on" not in st.session_state:
+        st.session_state["trade_expand_on"] = bool(_D["expand_interval"])
+    if "trade_expand_start" not in st.session_state:
+        st.session_state["trade_expand_start"] = int(_D["expand_start"])
+    if "trade_expand_ratio" not in st.session_state:
+        st.session_state["trade_expand_ratio"] = float(_D["expand_ratio"])
+    if "trade_winner_interval_pct" not in st.session_state:
+        st.session_state["trade_winner_interval_pct"] = float(_D["winner_add_interval"]) * 100.0
+    if "trade_lot_mult" not in st.session_state:
+        st.session_state["trade_lot_mult"] = float(_D["lot_multiplier"])
+    if "trade_max_entries" not in st.session_state:
+        st.session_state["trade_max_entries"] = int(_D["max_entries"])
+    if "trade_basket_tp_pct" not in st.session_state:
+        st.session_state["trade_basket_tp_pct"] = float(_D["basket_tp"]) * 100.0
+    if "trade_basket_sl_pct" not in st.session_state:
+        st.session_state["trade_basket_sl_pct"] = float(_D["basket_sl"]) * 100.0
+    if "trade_confirm_bars" not in st.session_state:
+        st.session_state["trade_confirm_bars"] = int(_D["confirm_bars"])
+    if "trade_partial_pct" not in st.session_state:
+        st.session_state["trade_partial_pct"] = float(_D["partial_close_ratio"]) * 100.0
+    if "trade_max_loss_pct" not in st.session_state:
+        st.session_state["trade_max_loss_pct"] = float(_D["max_loss_pct"]) * 100.0
+    _e1, _e2, _e3 = st.columns(3)
+    _e1.checkbox("간격 확대", key="trade_expand_on")
+    _e2.number_input("확대 시작 회차", min_value=2, max_value=30, step=1, key="trade_expand_start",
+                     help="이 회차부터 간격이 커집니다. 6이면 1~5회는 기본 간격, 6회차부터 확대입니다.")
+    _e3.number_input("확대 배수", min_value=1.0, max_value=3.0, step=0.05, key="trade_expand_ratio")
+    _w1, _w2, _w3 = st.columns(3)
+    _w1.number_input("이긴 쪽 간격 (계좌 %)", min_value=0.1, step=0.5, key="trade_winner_interval_pct",
+                     help="추격 추가와 비중 이동을 반복할 때의 간격. 그리드 간격과 따로 저장됩니다.")
+    _w2.number_input("랏 배수", min_value=1.0, step=0.1, key="trade_lot_mult")
+    _w3.number_input("방향별 최대 진입", min_value=1, max_value=99, step=1, key="trade_max_entries")
+    _r1, _r2, _r3 = st.columns(3)
+    _r1.number_input("바스켓 익절 %", min_value=0.1, step=0.5, key="trade_basket_tp_pct")
+    _r2.number_input("바스켓 손절 % (전환 전 백스톱)", min_value=0.0, step=0.5, key="trade_basket_sl_pct",
+                     help="순수량이 이긴 쪽으로 넘어가기 전의 마지막 한도. 100 USDT·15% = 15 USDT. 값을 느슨하게 바꾸지 마세요.")
+    _r3.number_input("최대 손실 % (투자금)", min_value=1.0, max_value=100.0, step=1.0, key="trade_max_loss_pct")
+    _c1, _c2 = st.columns(2)
+    _c1.number_input("확인 봉 수", min_value=1, max_value=20, step=1, key="trade_confirm_bars")
+    _c2.number_input("진 쪽 축소 비율 %", min_value=5.0, max_value=100.0, step=5.0, key="trade_partial_pct")
+
 _save_col, _ = st.columns([1, 3])
 with _save_col:
     if st.button("설정 저장", use_container_width=True):
-        _err = _save_trading(_symbol, _inst, int(_leverage), _margin, float(_investment), _markets)
+        _strat = _strategy_from_state()
+        _err = _save_trading(
+            _symbol, _inst, int(_leverage), _margin, float(_investment), _markets, _strat,
+        )
         if _err:
             st.error(_err)
         else:
-            st.toast(f"저장했습니다. {_want}")
-            if _want:
-                st.success(f"저장 완료 — {_want}. 종목을 바꿨으면 엔진을 다시 시작하세요.")
+            _running_now = bool(get_state().is_running)
+            if _running_now:
+                _push_strategy(_strat)
+                st.success(
+                    "저장했고 실행 중인 엔진에 전달했습니다. "
+                    "다음 틱에 평균가 기준으로 그리드를 다시 걸고, 걸려 있던 추가 지정가는 새 가격으로 바꿉니다. "
+                    "종목을 바꿨으면 엔진을 다시 시작해야 합니다."
+                )
+            else:
+                st.success(
+                    "설정 파일에 저장했습니다. 엔진이 꺼져 있어 지금은 적용되지 않습니다. "
+                    "엔진을 시작하면 이 값을 읽습니다. 종목 변경도 재시작이 필요합니다."
+                )
+            st.toast("저장했습니다.")
 
 
+def _fmt_px(v: float) -> str:
+    return f"{v:,.4f}" if v else "-"
+
+
+def _dist_txt(level: float, ref: float) -> str:
+    if level <= 0 or ref <= 0:
+        return "-"
+    return f"{(level - ref) / ref * 100:+.3f}%"
+
+
+def _render_grid_status(s, entry: dict) -> None:
+    """엔진이 걸어 둔 다음 추가 가격. 간격은 계좌 % 와 가격 % 를 같이 보여 준다."""
+    from strategies.strategy_01_grid_martingale.grid_interval import expand_applies, price_pct
+
+    strat = _strategy_from_state()
+    lev = max(1, int(entry.get("leverage") or 1))
+    live_base = float(getattr(s, "base_interval", 0.0) or 0.0)
+    base = live_base or float(strat["base_interval"])
+    px = price_pct(base, lev) * 100.0
+    st.markdown("**그리드 간격 (불리한 쪽 추가)**")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("계좌 손실 간격", f"{base * 100:.2f}%")
+    c2.metric(f"가격 간격 ({lev}x)", f"{px:.3f}%")
+    c3.metric("다음 행동", getattr(s, "next_action_ko", "") or "대기")
+    if live_base and abs(live_base - float(strat["base_interval"])) > 1e-6:
+        st.caption("화면의 저장 전 값과 엔진이 적용 중인 간격이 다릅니다. 설정 저장을 누르면 엔진이 다시 겁니다.")
+    elif not bool(s.is_running):
+        st.caption("엔진이 꺼져 있습니다. 아래 다음 추가 가격은 포지션이 생긴 뒤에 계산됩니다. 저장은 파일에만 남습니다.")
+
+    def _row(side: str, avg: float, last: float, level: float, entry_no: int, iv: float,
+             rest_px: float, rest_qty: float, rest_st: str) -> None:
+        use_iv = iv or base
+        expands = expand_applies(
+            entry_no,
+            bool(getattr(s, "grid_expand_on", strat["expand_interval"])),
+            int(getattr(s, "expand_start_n", strat["expand_start"]) or 6),
+        )
+        label = "롱" if side == "long" else "숏"
+        st.markdown(
+            f"**{label}** 다음 추가 {entry_no or '-'}회차"
+            f"{' · 간격 확대' if expands else ' · 기본 간격'} "
+            f"(이 회차 계좌 {use_iv * 100:.2f}% = 가격 {price_pct(use_iv, lev) * 100:.3f}%)"
+        )
+        st.caption(
+            f"걸 가격 {_fmt_px(level)} · 평균 대비 {_dist_txt(level, avg)} · "
+            f"현재가 대비 {_dist_txt(level, last)} · "
+            f"선주문 {_fmt_px(rest_px)} × {rest_qty:g} {rest_st or '없음'}"
+        )
+
+    last = float(s.last_price or 0.0)
+    _row(
+        "long", float(s.long_avg_price or 0), last, float(s.long_grid_price or 0),
+        int(getattr(s, "long_next_entry", 0) or 0),
+        float(getattr(s, "long_next_interval", 0) or 0),
+        float(getattr(s, "long_resting_price", 0) or 0),
+        float(getattr(s, "long_resting_qty", 0) or 0),
+        str(getattr(s, "long_resting_status", "") or ""),
+    )
+    _row(
+        "short", float(s.short_avg_price or 0), last, float(s.short_grid_price or 0),
+        int(getattr(s, "short_next_entry", 0) or 0),
+        float(getattr(s, "short_next_interval", 0) or 0),
+        float(getattr(s, "short_resting_price", 0) or 0),
+        float(getattr(s, "short_resting_qty", 0) or 0),
+        str(getattr(s, "short_resting_status", "") or ""),
+    )
+    net = float(getattr(s, "net_qty", 0) or 0)
+    bigger = "롱" if net > 0 else ("숏" if net < 0 else "같음")
+    with_w = "예" if getattr(s, "net_with_winner", False) else "아니오"
+    eb_l = float(getattr(s, "long_even_break", 0) or 0)
+    eb_s = float(getattr(s, "short_even_break", 0) or 0)
+    st.caption(
+        f"순수량(롱−숏) {net:+.6f} · 더 큰 쪽 {bigger} · 이긴 쪽과 같음 {with_w} · "
+        f"단계 {getattr(s, 'hedge_phase', '') or '-'} · "
+        f"본전 롱 {_fmt_px(eb_l)} / 숏 {_fmt_px(eb_s)} · "
+        f"스탑 롱 {_fmt_px(float(getattr(s, 'long_trail_stop', 0) or 0))} "
+        f"({getattr(s, 'lock_label_long', '') or '-'}) / "
+        f"숏 {_fmt_px(float(getattr(s, 'short_trail_stop', 0) or 0))} "
+        f"({getattr(s, 'lock_label_short', '') or '-'}) · "
+        f"합산 증거금(추정) {float(getattr(s, 'combined_margin', 0) or 0):,.2f} USDT"
+    )
 def _saved_entry() -> dict:
     return {
         "symbol": str(st.session_state.get("trade_symbol_final") or ""),
@@ -401,11 +646,12 @@ def render_live():
         if st.button("▶ 시작", type="primary", key="trade_start"):
             err = _save_trading(
                 entry["symbol"], entry["instrument"], lev, entry["margin"],
-                entry["investment"], _markets,
+                entry["investment"], _markets, _strategy_from_state(),
             )
             if err:
                 st.error(err)
             else:
+                _push_strategy(_strategy_from_state())
                 st.session_state["trade_suppress_error_before"] = time.time()
                 payload = dict(
                     cmd_first_entry_usdt=amount,
@@ -429,6 +675,7 @@ def render_live():
     m5.metric("숏 미실현", f"{s.short_unrealized_pnl:+.4f}")
 
     st.divider()
+    _render_grid_status(s, entry)
     col_l, col_s = st.columns(2)
     with col_l:
         st.subheader("롱 포지션")
@@ -453,12 +700,18 @@ def render_live():
 | 추가 진입 | {s.short_entries}회 |
 """)
 
-    st.markdown("**마진 손실률**")
-    loss_pct = s.margin_loss_pct * 100
-    bar_color = "🟩" if loss_pct < 15 else "🟨" if loss_pct < 25 else "🟥"
-    filled = int(min(loss_pct, 100) / 2)
+    cap = float(getattr(s, "max_loss_pct", 0.0) or 0.30) * 100.0
+    loss_pct = float(getattr(s, "investment_loss_pct", 0.0) or 0.0) * 100.0
+    if loss_pct <= 0 and float(s.margin_loss_pct or 0) > 0 and not getattr(s, "max_loss_pct", 0):
+        loss_pct = float(s.margin_loss_pct) * 100.0
+    sl_cap = float(getattr(s, "basket_sl_pct", 0.0) or 0.0) * 100.0
+    st.markdown("**투자금 대비 손실**")
+    bar_color = "🟩" if loss_pct < sl_cap * 0.5 else "🟨" if loss_pct < cap else "🟥"
+    filled = int(min(max(loss_pct, 0.0), 100.0) / 2)
     empty = 50 - filled
-    st.markdown(f"{bar_color * filled}{'⬜' * empty} {loss_pct:.1f}% / 30%")
+    st.markdown(f"{bar_color * filled}{'⬜' * empty} {loss_pct:.1f}% / {cap:.0f}%")
+    if sl_cap > 0:
+        st.caption(f"순수량이 이긴 쪽으로 넘어가기 전 바스켓 손절 {sl_cap:.0f}% (투자금 기준). 한 방향 추세라고 양쪽을 바로 청산하지 않습니다.")
 
     st.divider()
     pnl_hist = s.pnl_history

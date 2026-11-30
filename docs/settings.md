@@ -52,16 +52,17 @@
 |----|-----------|------------|------|
 | `grid.initial_lot` | `0.01` | 계산값 | 최초 진입 랏 |
 | `grid.lot_multiplier` | `1.2` | `1.2` | 마틴게일 랏 배수 |
-| `grid.base_interval` | `0.06` | 사용자 조정 | 추가 진입 간격 (미실현 손실%) |
+| `grid.base_interval` | `0.06` | 사용자 조정 | 불리한 쪽 추가 간격 (계좌 미실현 손실%). 가격% = 값/레버리지. 10배면 0.6% |
+| `grid.winner_add_interval` | `0.06` | `0.06` | 이긴 쪽 추격·비중 이동 반복 간격. base_interval 과 별개 |
+| `grid.expand_start` | `6` | `6` | 이 회차부터 간격 확대 (1~5회차는 base, 6회차부터) |
 | `grid.basket_tp` | `0.05` | 사용자 조정 | 바스켓 익절 목표 (합산 수익%) |
 | `grid.max_entries_per_side` | `99` | `99` | 한 방향 최대 추가 진입 횟수 |
 | `grid.expand_interval` | `true` | `true` | 간격 확대 여부 |
-| `grid.expand_start` | `6` | `6` | 간격 확대 시작 회차 |
-| `grid.expand_ratio` | `1.1` | `1.1` | 간격 확대 배수 |
+| `grid.expand_ratio` | `1.1` | `1.1` | 간격 확대 배수. 6회차 = base × ratio^1 |
 | `grid.use_long` | `true` | `true` | 롱 방향 활성화 |
 | `grid.use_short` | `true` | `true` | 숏 방향 활성화 |
 | `grid.stop_reverse_on_trend` | `false` | `false` | 추세 감지 시 역방향 중단 |
-| `grid.basket_sl` | `0.0` | `0.0` | 바스켓 손절 (0=비활성) |
+| `grid.basket_sl` | `0.15` | `0.15` | 순수량이 이긴 쪽으로 넘어가기 전 합산 손절 (투자금 대비). 0이면 비활성. 기본을 더 느슨하게 두지 않는다 |
 | `grid.spread_stop_threshold` | `80` | 사용자 조정 | 스프레드 초과 시 신규 진입 중단 |
 
 ## 리스크 제한

@@ -84,12 +84,22 @@ with st.form("backtest_form"):
     st.markdown("**그리드 파라미터** (기본값은 settings.yaml 사용)")
     g = cfg.get("grid", {})
     gc1, gc2, gc3, gc4 = st.columns(4)
-    base_int = gc1.number_input("진입 간격 (%)", value=float(g.get("base_interval", 0.06)) * 100,
-                                 step=0.5) / 100
+    base_int = gc1.number_input(
+        "그리드 간격 (계좌 손실 %)",
+        value=float(g.get("base_interval", 0.06)) * 100,
+        step=0.5,
+        help="6 = 0.06. 10배면 가격 0.6%. 불리한 쪽 추가에만 사용. "
+             "테이커 왕복 0.12%는 그 한 칸(0.6%)의 상당 부분입니다.",
+    ) / 100
     basket_tp = gc2.number_input("익절 목표 (%)", value=float(g.get("basket_tp", 0.05)) * 100,
                                   step=0.5) / 100
     lot_mult = gc3.number_input("랏 배수", value=float(g.get("lot_multiplier", 1.2)), step=0.1)
     expand_ratio = gc4.number_input("간격 확대 배수", value=float(g.get("expand_ratio", 1.1)), step=0.05)
+    do_sweep = st.checkbox(
+        "실행 후 간격 스윕 (설정 파일은 바꾸지 않음)",
+        value=False,
+        help="같은 봉으로 간격·확대 배수·랏 배수를 몇 개만 비교합니다. 인샘플이며 실전 기본값을 덮어쓰지 않습니다.",
+    )
 
     submitted = st.form_submit_button("🚀 백테스트 실행", type="primary")
 
@@ -138,7 +148,21 @@ if submitted:
                 await db.init(cfg.get("database", {}).get("path", inst.db_path(PROFILE)))
                 engine = BacktestEngine(bt_cfg)
                 engine.on_progress(on_progress)
-                return await engine.run(start_utc, end_utc)
+                out = await engine.run(start_utc, end_utc)
+                candles = getattr(engine, "_candles_used", None) or []
+                if do_sweep and candles:
+                    from backtest.sweep import sweep_grid
+                    ratio = float(bt_cfg["grid"]["expand_ratio"])
+                    lot = float(bt_cfg["grid"]["lot_multiplier"])
+                    ratios = [1.0] if abs(ratio - 1.0) < 1e-9 else [1.0, ratio]
+                    lots = [1.2] if abs(lot - 1.2) < 1e-9 else [1.2, lot]
+                    out["sweep"] = await sweep_grid(
+                        candles, bt_cfg,
+                        [0.03, 0.04, 0.06, 0.08, 0.10],
+                        expand_ratios=ratios,
+                        lot_multipliers=lots,
+                    )
+                return out
 
             result = asyncio.run(run_bt())
         except Exception as e:
@@ -191,3 +215,27 @@ if submitted:
             fig.update_layout(title="누적 순 손익 (USDT)", height=300,
                                xaxis_title="바스켓 #", yaxis_title="USDT")
             st.plotly_chart(fig, use_container_width=True)
+
+        sweep_rows = result.get("sweep") or []
+        if sweep_rows:
+            st.subheader("간격 스윕 (인샘플)")
+            st.caption(
+                "같은 봉으로 비교한 결과입니다. 실전 설정(base_interval 0.06)을 덮어쓰지 않습니다. "
+                "표에서 좋아 보이는 값을 자동으로 적용하지 않습니다."
+            )
+            st.dataframe(
+                pd.DataFrame(sweep_rows).rename(columns={
+                    "account_loss_pct": "계좌 %",
+                    "price_pct": "가격 %",
+                    "expand_ratio": "확대 배수",
+                    "lot_multiplier": "랏 배수",
+                    "net_pnl": "순손익",
+                    "fees": "수수료",
+                    "max_dd_pct": "MDD %",
+                    "add_count": "추가 횟수",
+                    "both_side_pct": "양쪽 보유 %",
+                    "net_flipped": "순수량 전환",
+                }),
+                hide_index=True,
+                use_container_width=True,
+            )

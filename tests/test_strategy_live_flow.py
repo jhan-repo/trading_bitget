@@ -36,7 +36,14 @@ class FakeRest:
         return 0
 
     async def cancel_order(self, order_id: str, symbol: str) -> bool:
+        order = self.orders.get(order_id)
+        if order is not None and order.get("status") == "open":
+            order["status"] = "canceled"
+            order["filled"] = 0
         return True
+
+    async def fetch_open_orders(self, symbol: str) -> List[Dict[str, Any]]:
+        return [o for o in self.orders.values() if o.get("status") == "open"]
 
     async def fetch_order_fee(self, *a: Any, **k: Any) -> float:
         return 0.0
@@ -59,6 +66,21 @@ class FakeRest:
                            "tif": tif, "hold": hold_side, "trade": trade_side})
         self._seq += 1
         oid = f"o{self._seq}"
+        # 레벨을 통과하지 않은 post_only 는 체결하지 않고 호가에 남겨 둔다.
+        if order_type == "limit" and price is not None and trade_side == "open":
+            px = float(price)
+            through = (hold_side == "long" and self.price < px) or (
+                hold_side == "short" and self.price > px
+            )
+            if not through:
+                self.orders[oid] = {
+                    "id": oid, "clientOrderId": client_oid, "symbol": symbol, "type": order_type,
+                    "side": side, "amount": qty, "price": px, "average": None, "filled": 0,
+                    "status": "open", "reduceOnly": False, "postOnly": tif == "post_only",
+                    "timeInForce": tif, "fee": None,
+                    "info": {"posSide": hold_side},
+                }
+                return normalize_order(self.orders[oid], hold_side=hold_side, trade_side=trade_side)
         fill_price = self.price
         q, avg = self.pos[hold_side]
         if trade_side == "open":
@@ -404,8 +426,8 @@ def test_auto_reentry_off_waits_after_basket_close(env) -> None:
 
             await _wait_for(lambda: any(c["trade"] == "close" for c in rest.calls))
             await _wait_for(lambda: strat._awaiting_entry)
-            # 재진입 주문이 나가지 않아야 한다
-            assert sum(1 for c in rest.calls if c["trade"] == "open") == 1
+            # 재진입 시장가는 없다. 청산 전에 걸어 둔 그리드 지정가는 진입이 아니다.
+            assert sum(1 for c in rest.calls if c["trade"] == "open" and c["type"] == "market") == 1
             assert shared.get_state().awaiting_entry is True
         finally:
             strat.is_active = False
@@ -628,35 +650,35 @@ def test_grid_add_entry_fires_on_tick_without_bar_close(env) -> None:
             shared.update_state(cmd_start_long=True)
             await _wait_for(lambda: rest.pos["long"][0] > 0)
 
-            # 내부에 지정된 그리드 가격 (레버리지 1, 간격 6%) — 거래소에는 미체결 주문이 없다
+            # 평균가에 있으면 그리드 가격에 post_only 를 미리 건다. 봉 마감은 기다리지 않는다.
             avg = strat._tracker.long_avg_price
             level = avg * (1 - 0.06)
             await strat.on_ticker(avg, 1)
+            await _wait_for(lambda: any(c["type"] == "limit" for c in rest.calls))
             assert strat._long_grid.level == pytest.approx(level)
             assert shared.get_state().long_grid_price == pytest.approx(level)
-            assert len(rest.calls) == 1
+            assert rest.calls[-1]["type"] == "limit" and rest.calls[-1]["price"] == pytest.approx(level)
 
-            # 아직 그리드 위 → 주문 없음 (kline 은 한 번도 오지 않았다)
+            # 아직 그리드 위 → 시장가 추가 없음
             rest.price = level + 50
             await strat.on_ticker(level + 50, 2)
             await asyncio.sleep(0.1)
-            assert len(rest.calls) == 1
+            assert sum(1 for c in rest.calls if c["type"] == "market") == 1
 
-            # 1분 안에 급락해 그리드 가격을 뚫으면 그 틱에 바로 진입
+            # 그리드를 통과하면 그 틱에 지정가를 취소하고 시장가로 체결
             rest.price = level - 100
             await strat.on_ticker(level - 100, 3)
-            await _wait_for(lambda: len(rest.calls) >= 2)
-            call = rest.calls[1]
-            assert call["hold"] == "long" and call["trade"] == "open" and call["side"] == "buy"
-            assert call["qty"] == pytest.approx(strat._get_lot(2))
             await _wait_for(lambda: strat._tracker.long_entries == 2)
+            markets = [c for c in rest.calls if c["type"] == "market" and c["trade"] == "open"]
+            assert len(markets) == 2
+            assert markets[-1]["hold"] == "long" and markets[-1]["qty"] == pytest.approx(strat._get_lot(2))
 
-            # 평균가가 낮아져 다음 그리드가 멀어졌으므로 같은 가격에서 중복 진입하지 않는다
+            # 같은 가격에서 시장가를 한 번 더 내지 않는다. 다음 칸 지정가는 더 아래다.
             await strat.on_ticker(level - 100, 4)
             await asyncio.sleep(0.8)
             await strat.on_ticker(level - 100, 5)
             await asyncio.sleep(0.2)
-            assert len(rest.calls) == 2
+            assert sum(1 for c in rest.calls if c["type"] == "market" and c["trade"] == "open") == 2
             assert strat._long_grid.level < level
         finally:
             strat.is_active = False
@@ -667,8 +689,8 @@ def test_grid_add_entry_fires_on_tick_without_bar_close(env) -> None:
     asyncio.run(scenario())
 
 
-def test_grid_add_entry_uses_post_only_at_best_quote(env) -> None:
-    """호가를 알면 post_only 지정가(최우선 호가 안쪽)로 낸다."""
+def test_grid_add_rests_at_level_and_markets_when_through(env) -> None:
+    """레벨 안이면 그 가격에 post_only. 이미 통과했으면 시장가."""
     async def scenario() -> None:
         await db.init(str(env / "t12.db"))
         rest = FakeRest()
@@ -681,15 +703,17 @@ def test_grid_add_entry_uses_post_only_at_best_quote(env) -> None:
             await strat.on_ticker(60000.0, 1)
             assert strat._short_grid.level == pytest.approx(level)
             assert shared.get_state().short_grid_price == pytest.approx(level)
+            await _wait_for(lambda: any(c["type"] == "limit" for c in rest.calls))
+            call = next(c for c in rest.calls if c["type"] == "limit")
+            assert call["hold"] == "short" and call["side"] == "sell" and call["trade"] == "open"
+            assert call["tif"] == "post_only" and call["price"] == pytest.approx(level)
 
             rest.price = level + 200
             shared.update_state(bid_price=level + 199, ask_price=level + 201)
             await strat.on_ticker(level + 200, 2)
-            await _wait_for(lambda: len(rest.calls) >= 1)
-            call = rest.calls[0]
-            assert call["hold"] == "short" and call["side"] == "sell" and call["trade"] == "open"
-            assert call["type"] == "limit" and call["tif"] == "post_only"
-            assert call["price"] == pytest.approx(level + 201)      # max(그리드가, ask)
+            await _wait_for(lambda: any(c["type"] == "market" and c["hold"] == "short" for c in rest.calls))
+            market = next(c for c in rest.calls if c["type"] == "market" and c["hold"] == "short")
+            assert market["trade"] == "open" and market["side"] == "sell"
         finally:
             strat.is_active = False
             task.cancel()
@@ -775,11 +799,12 @@ def test_unknown_order_outcome_resyncs_position_instead_of_resending(env) -> Non
             # 주문은 실제로 체결됐지만(거래소 포지션 증가) 응답을 못 받은 상황
             rest.pos["long"] = [0.022, 58000.0]
             rest.fail_next_order = OrderOutcomeUnknown("ACK 시간초과")
+            before = len(rest.calls)                       # 통과 전에 걸어 둔 지정가
             rest.price = level - 100
             await strat.on_ticker(level - 100, 2)
             await _wait_for(lambda: strat._tracker.long_qty > 0.021)
             assert strat._tracker.long_avg_price == pytest.approx(58000.0)
-            assert len(rest.calls) == 0                      # 같은 주문을 다시 보내지 않았다
+            assert len(rest.calls) == before               # 결과 불명 주문은 다시 보내지 않았다
             assert "결과 불명" in shared.get_state().last_error
         finally:
             strat.is_active = False
