@@ -17,7 +17,9 @@ from core.order.position_tracker import PositionTracker
 from strategies.strategy_01_grid_martingale import grid_martingale as gm
 from strategies.strategy_01_grid_martingale.grid_martingale import GridMartingaleStrategy
 from strategies.strategy_01_grid_martingale.position_stop import WorkingStop, plan_exchange_stop
-from tests.test_strategy_live_flow import SYMBOL, FakeRest, _config, _wait_for, reset_shared
+from tests.test_strategy_live_flow import (
+    SYMBOL, FakeRest, _config, _wait_for, push_reentry_move, reset_shared,
+)
 from ui import state as shared
 
 
@@ -377,8 +379,12 @@ def test_stop_fill_is_a_close_and_follows_reentry_rules(env) -> None:
             await _quiet(strat)
             assert strat._pending["short"] == ""
             assert "resting-add" in rest.order_cancels
+            assert [c for c in rest.calls[before:] if c["trade"] == "open"] == []
+            assert strat._pending_reentry and strat._awaiting_entry
+            await push_reentry_move(strat, rest.price, side="long")
+            await _quiet(strat)
             opens = [c for c in rest.calls[before:] if c["trade"] == "open"]
-            assert opens, "스탑 체결 뒤 자동 재진입이 없습니다"
+            assert opens, "스탑 체결 뒤 포인트 이동으로 재진입이 없습니다"
             assert all(c["trade"] != "open" or c["hold"] in ("long", "short") for c in opens)
             # 사라진 숏을 다시 '진입 체결'로 더하지 않는다. 재진입은 새 주문이다.
             assert strat._tracker is not None

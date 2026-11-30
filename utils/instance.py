@@ -230,3 +230,54 @@ def persist_first_entry_usdt(
     cfg["grid"] = grid
     save_settings(p, cfg)
     return True
+
+
+def persist_reentry_rule(
+    timeframe: Optional[str] = None,
+    points: Optional[float] = None,
+    profile: Optional[str] = None,
+) -> bool:
+    """매매 페이지의 재진입 기준 타임프레임·포인트를 프로필 설정의 timeframe 에 남긴다.
+
+    direction_tf(사이클 중 추세 전환)와 종목은 건드리지 않는다.
+    엔진을 다시 시작해도 같은 값을 읽는다. 프로필이 없으면 파일을 쓰지 않는다.
+    """
+    from strategies.strategy_01_grid_martingale.reentry_move import (
+        normalize_timeframe,
+        parse_points,
+    )
+
+    p = env_profile() if profile is None else normalize(profile)
+    if p not in PROFILES:
+        return False
+    tf: Optional[str] = None
+    if timeframe is not None:
+        tf = normalize_timeframe(timeframe)
+        if not tf:
+            return False
+    pts: Optional[float] = None
+    if points is not None:
+        pts = parse_points(points)
+        if pts is None:
+            return False
+    if tf is None and pts is None:
+        return False
+    cfg = load_settings(p)
+    block = dict(cfg.get("timeframe") or {})
+    changed = False
+    if tf is not None and block.get("reentry_tf") != tf:
+        block["reentry_tf"] = tf
+        changed = True
+    if pts is not None:
+        try:
+            prev = float(block.get("reentry_points"))
+        except (TypeError, ValueError):
+            prev = None
+        if prev is None or abs(prev - pts) >= 1e-9:
+            block["reentry_points"] = pts
+            changed = True
+    if not changed:
+        return True
+    cfg["timeframe"] = block
+    save_settings(p, cfg)
+    return True

@@ -45,6 +45,7 @@ class BitgetWS:
         self._kline_cbs: Dict[str, KlineCallback] = {}   # interval → callback
         self._order_cb: Optional[OrderCallback] = None
         self._running = False
+        self._kline_started: set[str] = set()
 
     async def load_markets(self) -> Dict[str, Any]:
         """ccxt 심볼 해석을 위해 마켓 로드 (TQQQ/USDT:USDT 등)"""
@@ -64,13 +65,26 @@ class BitgetWS:
     def on_order(self, cb: OrderCallback) -> None:
         self._order_cb = cb
 
+    def ensure_kline(self, interval: str) -> None:
+        """이미 돌고 있으면 그 타임프레임 구독을 추가한다. 시작 전이면 목록만 늘린다."""
+        if not interval:
+            return
+        if interval not in self._timeframes:
+            self._timeframes.append(interval)
+        if self._running and interval not in self._kline_started:
+            self._kline_started.add(interval)
+            asyncio.create_task(self._watch_kline(interval))
+
     async def start(self) -> None:
         """모든 구독 태스크를 asyncio.gather로 동시 실행"""
         self._running = True
         tasks = []
         if self._ticker_cb:
             tasks.append(self._watch_ticker())
-        for tf in self._timeframes:
+        for tf in list(self._timeframes):
+            if tf in self._kline_started:
+                continue
+            self._kline_started.add(tf)
             tasks.append(self._watch_kline(tf))
         if self._order_cb:
             tasks.append(self._watch_orders())

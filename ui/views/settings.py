@@ -218,7 +218,10 @@ with tab2:
     st.caption("10m 등 비표준은 ticker에서 자동 조립")
 
     if st.button("타임프레임 저장"):
-        cfg["timeframe"] = {"direction_tf": direction_tf, "entry_tf": entry_tf}
+        tf_saved = dict(cfg.get("timeframe") or {})
+        tf_saved["direction_tf"] = direction_tf
+        tf_saved["entry_tf"] = entry_tf
+        cfg["timeframe"] = tf_saved
         save_config(cfg)
         st.success("✅ 저장 완료")
 

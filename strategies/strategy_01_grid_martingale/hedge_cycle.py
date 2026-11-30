@@ -560,4 +560,14 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _b("use_long")
     _b("use_short")
     _b("stop_reverse_on_trend")
+    if "reentry_tf" in src and src["reentry_tf"] not in (None, ""):
+        from strategies.strategy_01_grid_martingale.reentry_move import normalize_timeframe
+        tf = normalize_timeframe(src["reentry_tf"])
+        if tf:
+            out["reentry_tf"] = tf
+    if "reentry_points" in src and src["reentry_points"] not in (None, ""):
+        from strategies.strategy_01_grid_martingale.reentry_move import parse_points
+        pts = parse_points(src["reentry_points"])
+        if pts is not None:
+            out["reentry_points"] = pts
     return out
