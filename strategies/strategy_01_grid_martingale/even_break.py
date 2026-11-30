@@ -3,6 +3,8 @@
 
 롱 60000, 고점 62000, 잠금 75%이면 스탑은 61500.
 고점이 갱신되면 스탑만 유리한 쪽으로 다시 계산하고, 그 가격에 닿으면 청산한다.
+본전을 한 번이라도 넘겼으면 스탑은 본전 또는 그보다 이익인 쪽에만 둔다.
+잠금이 본전보다 이익이면 본전으로 느슨하게 내리지 않는다.
 """
 from __future__ import annotations
 
@@ -84,6 +86,43 @@ def lock_ratio_for_move(
     return keep_small
 
 
+def extreme_cleared_even_break(side: str, peak: float, even_break: float) -> bool:
+    """유리한 극값이 수수료 포함 본전을 넘겼는지.
+
+    롱은 고점이 본전보다 위, 숏은 저점이 본전보다 아래일 때다.
+    """
+    if side not in ("long", "short") or even_break <= 0 or peak <= 0:
+        return False
+    if side == "long":
+        return peak > even_break
+    return peak < even_break
+
+
+def protects_even_break(side: str, stop: float, even_break: float) -> bool:
+    """스탑이 본전 또는 그 이익 쪽인지. 본전이 없으면 가격만 있으면 된다."""
+    if stop <= 0 or side not in ("long", "short"):
+        return False
+    if even_break <= 0:
+        return True
+    if side == "long":
+        return stop >= even_break
+    return stop <= even_break
+
+
+def _keep_profit_stop(
+    side: str,
+    stored_stop: float,
+    price: float,
+    even_break: float,
+) -> tuple[float, bool]:
+    """본전을 넘기기 전에는 새 스탑을 만들지 않는다. 이미 이익 쪽인 스탑만 유지한다."""
+    if stored_stop > 0 and protects_even_break(side, stored_stop, even_break):
+        if side == "long":
+            return stored_stop, price <= stored_stop
+        return stored_stop, price >= stored_stop
+    return 0.0, False
+
+
 def ratchet_stop(
     side: str,
     avg_price: float,
@@ -93,26 +132,56 @@ def ratchet_stop(
     lock_ratio: float,
     even_break: float,
 ) -> tuple[float, bool]:
-    """스탑을 유리한 방향으로만 옮기고, 현재가가 스탑에 닿았는지 반환.
+    """스탑을 이익 방향으로만 옮기고, 현재가가 스탑에 닿았는지 반환.
 
     롱: 스탑 = 평균가 + (고점-평균가) × 잠금비율. 예) 60000, 고점 62000, 75% → 61500.
-    본전가가 그 스탑보다 유리하면 본전가까지 끌어올린다.
+    본전을 넘긴 적이 있으면 스탑은 본전과 잠금 중 더 이익인 가격이다.
+    이미 더 타이트한 스탑은 본전으로 되돌리지 않는다.
+    한 번 걸어 둔 스탑에 가격이 닿으면 청산이다. 손실 쪽 옛 스탑은 남기지 않는다.
     반환: (새 스탑, 청산 여부). 스탑 0 은 아직 없음.
     """
     if side not in ("long", "short") or avg_price <= 0 or price <= 0 or lock_ratio <= 0:
         return stored_stop, False
+    cleared = even_break > 0 and extreme_cleared_even_break(side, peak, even_break)
     if side == "long":
         extreme = peak if peak > avg_price else avg_price
         raw = avg_price + (extreme - avg_price) * lock_ratio
+        if even_break > 0 and not cleared:
+            return _keep_profit_stop("long", stored_stop, price, even_break)
         proposed = max(raw, even_break) if even_break > 0 else raw
-        if stored_stop > 0:
+        if stored_stop > 0 and protects_even_break("long", stored_stop, even_break):
             proposed = max(proposed, stored_stop)
-        armed = proposed if proposed < price else stored_stop
-        return armed, armed > 0 and price <= armed
+        if even_break > 0 and proposed < even_break:
+            proposed = even_break
+        return _arm_or_hold("long", proposed, price, stored_stop)
     extreme = peak if 0 < peak < avg_price else avg_price
     raw = avg_price - (avg_price - extreme) * lock_ratio
+    if even_break > 0 and not cleared:
+        return _keep_profit_stop("short", stored_stop, price, even_break)
     proposed = min(raw, even_break) if even_break > 0 else raw
-    if stored_stop > 0:
+    if stored_stop > 0 and protects_even_break("short", stored_stop, even_break):
         proposed = min(proposed, stored_stop)
-    armed = proposed if proposed > price else stored_stop
-    return armed, armed > 0 and price >= armed
+    if even_break > 0 and proposed > even_break:
+        proposed = even_break
+    return _arm_or_hold("short", proposed, price, stored_stop)
+
+
+def _arm_or_hold(
+    side: str,
+    proposed: float,
+    price: float,
+    stored_stop: float,
+) -> tuple[float, bool]:
+    """가격이 아직 스탑 밖이면 건다. 이미 닿았으면, 전에 걸려 있던 스탑이 있을 때만 청산한다.
+
+    평균이 바뀌며 옛 고점이 갑자기 스탑을 현재가 너머로 만들면, 그 틱에 바로
+    청산하지 않는다. 한 번 걸어 둔 뒤에는 그 가격(또는 더 이익인 가격)에 닿으면 청산한다.
+    """
+    if proposed <= 0:
+        return 0.0, False
+    through = price <= proposed if side == "long" else price >= proposed
+    if not through:
+        return proposed, False
+    if stored_stop > 0:
+        return proposed, True
+    return 0.0, False

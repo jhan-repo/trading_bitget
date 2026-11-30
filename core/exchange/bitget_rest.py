@@ -590,6 +590,233 @@ class BitgetRest:
         from logger import async_logger
         async_logger.warning(msg, "BitgetRest")
 
+    # ── 포지션 스탑 (UTA strategy tpsl) ──────────────────────────────────────
+
+    _STOP_CLIENT_MARK = "tb_sl"
+
+    def _format_price(self, symbol: str, price: float) -> str:
+        fn = getattr(self._exchange, "price_to_precision", None)
+        if fn is not None:
+            try:
+                return str(fn(symbol, price))
+            except Exception:
+                pass
+        text = f"{float(price):.10f}".rstrip("0").rstrip(".")
+        return text or "0"
+
+    def _trigger_text(self, symbol: str, hold_side: str, price: float,
+                      even_break: float = 0.0) -> str:
+        """호가 단위로 맞추되, 반올림이 본전 손실 쪽으로 넘어가면 한 칸 당긴다.
+
+        숏 스탑은 본전 이하, 롱 스탑은 본전 이상이어야 한다.
+        """
+        text = self._format_price(symbol, price)
+        if even_break <= 0 or hold_side not in ("long", "short"):
+            return text
+        try:
+            got = float(text)
+        except ValueError:
+            return text
+        loss = (hold_side == "short" and got > even_break) or (
+            hold_side == "long" and got < even_break
+        )
+        if not loss:
+            return text
+        # 호가 단위가 본전을 넘어가면, 본전에서 이익 쪽으로 벌려 다시 맞춘다.
+        span = max(abs(even_break) * 1e-4, 1e-4)
+        for _ in range(16):
+            cursor = even_break - span if hold_side == "short" else even_break + span
+            if cursor <= 0:
+                break
+            text = self._format_price(symbol, cursor)
+            try:
+                got = float(text)
+            except ValueError:
+                return text
+            if hold_side == "short" and got <= even_break:
+                return text
+            if hold_side == "long" and got >= even_break:
+                return text
+            span *= 2
+        return text
+
+    @staticmethod
+    def _strategy_rows(payload: Any) -> List[Dict[str, Any]]:
+        if isinstance(payload, list):
+            return [row for row in payload if isinstance(row, dict)]
+        if isinstance(payload, dict):
+            rows = payload.get("list") or payload.get("data") or []
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+        return []
+
+    def _check_strategy(self, res: Any, what: str) -> Dict[str, Any]:
+        if not isinstance(res, dict):
+            raise RuntimeError(f"{what} 응답이 없습니다")
+        code = str(res.get("code") or "00000")
+        if code not in ("00000", "0"):
+            raise RuntimeError(str(res.get("msg") or res))
+        data = res.get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def place_position_stop(
+        self,
+        symbol: str,
+        hold_side: str,
+        trigger_price: float,
+        client_oid: str,
+        even_break: float = 0.0,
+    ) -> Dict[str, Any]:
+        """헤지 격리 포지션의 한쪽만 닫는 reduce-only 스탑.
+
+        UTA `POST /api/v3/trade/place-strategy-order` type=tpsl, tpslMode=full.
+        익절은 넣지 않는다. 숏은 buy+posSide=short, 롱은 sell+posSide=long.
+        """
+        if hold_side not in ("long", "short") or trigger_price <= 0:
+            raise ValueError("포지션 스탑 방향 또는 가격이 없습니다")
+        post = getattr(self._exchange, "privateUtaPostV3TradePlaceStrategyOrder", None)
+        if post is None:
+            raise RuntimeError("UTA place-strategy-order 를 호출할 수 없습니다")
+        symbol_id = self._futures_symbol_id(symbol)
+        trigger = self._trigger_text(symbol, hold_side, trigger_price, even_break)
+        body = {
+            "category": "USDT-FUTURES",
+            "symbol": symbol_id,
+            "type": "tpsl",
+            "tpslMode": "full",
+            "marginMode": self.margin_mode,
+            "posSide": hold_side,
+            "side": "sell" if hold_side == "long" else "buy",
+            "reduceOnly": "yes",
+            "stopLoss": trigger,
+            "slTriggerBy": "market",
+            "slOrderType": "market",
+            "clientOid": client_oid,
+        }
+        res = await post(body)
+        data = self._check_strategy(res, "포지션 스탑")
+        return {
+            "order_id": str(data.get("orderId") or ""),
+            "client_oid": str(data.get("clientOid") or client_oid),
+            "trigger_price": float(trigger),
+            "body": body,
+        }
+
+    async def modify_position_stop(
+        self,
+        symbol: str,
+        order_id: str,
+        trigger_price: float,
+        client_oid: str = "",
+        hold_side: str = "",
+        even_break: float = 0.0,
+    ) -> bool:
+        """걸려 있는 스탑의 발동가만 바꾼다. 수량은 전량 모드라 다시 넣지 않는다."""
+        post = getattr(self._exchange, "privateUtaPostV3TradeModifyStrategyOrder", None)
+        if post is None or trigger_price <= 0 or not (order_id or client_oid):
+            return False
+        trigger = self._trigger_text(symbol, hold_side or "short", trigger_price, even_break)
+        body: Dict[str, Any] = {
+            "stopLoss": trigger,
+            "slTriggerBy": "market",
+            "slOrderType": "market",
+        }
+        if order_id:
+            body["orderId"] = order_id
+        if client_oid:
+            body["clientOid"] = client_oid
+        res = await post(body)
+        self._check_strategy(res, "포지션 스탑 수정")
+        return True
+
+    async def cancel_position_stop(self, order_id: str = "", client_oid: str = "") -> bool:
+        post = getattr(self._exchange, "privateUtaPostV3TradeCancelStrategyOrder", None)
+        if post is None or not (order_id or client_oid):
+            return False
+        body: Dict[str, Any] = {}
+        if order_id:
+            body["orderId"] = order_id
+        if client_oid:
+            body["clientOid"] = client_oid
+        try:
+            res = await post(body)
+            self._check_strategy(res, "포지션 스탑 취소")
+            return True
+        except Exception as exc:
+            self._warn(f"포지션 스탑 취소 실패: {exc}")
+            return False
+
+    async def _strategy_orders(self, kind: str, symbol: str) -> List[Dict[str, Any]]:
+        name = (
+            "privateUtaGetV3TradeUnfilledStrategyOrders"
+            if kind == "unfilled"
+            else "privateUtaGetV3TradeHistoryStrategyOrders"
+        )
+        get = getattr(self._exchange, name, None)
+        if get is None:
+            return []
+        res = await get({
+            "category": "USDT-FUTURES",
+            "symbol": self._futures_symbol_id(symbol),
+            "type": "tpsl",
+        })
+        if not isinstance(res, dict):
+            return []
+        code = str(res.get("code") or "00000")
+        if code not in ("00000", "0"):
+            return []
+        return self._strategy_rows(res.get("data"))
+
+    async def find_position_stop(self, symbol: str, hold_side: str) -> Optional[Dict[str, Any]]:
+        """이 봇이 걸어 둔 미체결 스탑. 재시작 뒤 같은 주문을 또 넣지 않기 위해 찾는다."""
+        want = self._futures_symbol_id(symbol)
+        for row in await self._strategy_orders("unfilled", symbol):
+            if str(row.get("posSide") or "") != hold_side:
+                continue
+            if str(row.get("symbol") or want) not in ("", want):
+                continue
+            coid = str(row.get("clientOid") or "")
+            if not coid.startswith(self._STOP_CLIENT_MARK):
+                continue
+            try:
+                price = float(row.get("stopLoss") or 0)
+            except (TypeError, ValueError):
+                price = 0.0
+            if price <= 0:
+                continue
+            return {
+                "order_id": str(row.get("orderId") or ""),
+                "client_oid": coid,
+                "trigger_price": price,
+                "pos_side": hold_side,
+            }
+        return None
+
+    async def position_stop_status(self, order_id: str, symbol: str = "") -> str:
+        """pending | filled | cancelled | unknown.
+
+        체결된 스탑은 히스토리 status=success 다. 자식 시장가 주문의 clientOid 는
+        우리 접두사가 아닐 수 있어, 포지션이 비면 이 상태로 청산을 구분한다.
+        """
+        if not order_id:
+            return "unknown"
+        try:
+            for row in await self._strategy_orders("unfilled", symbol):
+                if str(row.get("orderId") or "") == order_id:
+                    return "pending"
+            for row in await self._strategy_orders("history", symbol):
+                if str(row.get("orderId") or "") != order_id:
+                    continue
+                status = str(row.get("status") or "").lower()
+                if status == "success":
+                    return "filled"
+                if status in ("cancelled", "canceled", "failed"):
+                    return "cancelled"
+        except Exception as exc:
+            self._warn(f"포지션 스탑 상태 조회 실패: {exc}")
+            return "unknown"
+        return "unknown"
+
     # ── OHLCV ────────────────────────────────────────────────────────────────
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str,

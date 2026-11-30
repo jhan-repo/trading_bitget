@@ -1,8 +1,12 @@
 """본전가와 상승분 비율 스탑."""
+import pytest
+
 from strategies.strategy_01_grid_martingale.even_break import (
     even_break_price,
+    extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
+    protects_even_break,
     ratchet_stop,
 )
 
@@ -87,3 +91,144 @@ def test_short_mirrors_the_lock() -> None:
     )
     assert stopped == 58500
     assert hit_back is True
+
+
+def test_live_short_65pct_lock_is_tighter_than_fee_breakeven() -> None:
+    """23:00 KST 숏 0.022 @ 59333, 저점 59111, 잠금 65%, 본전 59284.67.
+
+    65% 잠금(59188.7)이 수수료 포함 본전보다 이익이다. 되돌림은 그 가격에서
+    청산되고, 본전을 넘어 손실로 두고 기다리지 않는다.
+    """
+    avg, qty, fee, rate = 59333.0, 0.022, 0.28070015468, 0.0006
+    eb = even_break_price("short", avg, qty, fee, 0.0, rate)
+    assert eb == pytest.approx(59284.6701, abs=1e-3)
+    stop, hit = ratchet_stop(
+        "short", avg_price=avg, peak=59111.0, price=59111.0,
+        stored_stop=0.0, lock_ratio=0.65, even_break=eb,
+    )
+    assert stop == pytest.approx(59188.7, abs=1e-4)
+    assert hit is False
+    assert stop < eb
+    assert net_if_close("short", stop, avg, qty, fee, 0.0, rate) > 0
+    back, hit_back = ratchet_stop(
+        "short", avg_price=avg, peak=59111.0, price=stop,
+        stored_stop=stop, lock_ratio=0.65, even_break=eb,
+    )
+    assert back == pytest.approx(stop)
+    assert hit_back is True
+    # 본전을 지나 평균 위로 올라와도 청산 가격은 본전 손실 쪽이 아니다.
+    through, hit_through = ratchet_stop(
+        "short", avg_price=avg, peak=59111.0, price=eb + 30,
+        stored_stop=stop, lock_ratio=0.65, even_break=eb,
+    )
+    assert through <= eb
+    assert hit_through is True
+    assert protects_even_break("short", through, eb)
+
+
+def test_live_long_mirrors_tighter_lock_and_breakeven_floor() -> None:
+    avg, qty, rate = 59333.0, 0.022, 0.0006
+    fee = avg * qty * 0.0002
+    eb = even_break_price("long", avg, qty, fee, 0.0, rate)
+    peak = avg * 1.003
+    assert extreme_cleared_even_break("long", peak, eb)
+    stop, hit = ratchet_stop(
+        "long", avg_price=avg, peak=peak, price=peak,
+        stored_stop=0.0, lock_ratio=0.65, even_break=eb,
+    )
+    raw = avg + (peak - avg) * 0.65
+    assert stop == pytest.approx(max(raw, eb))
+    assert stop >= eb
+    assert hit is False
+    assert net_if_close("long", stop, avg, qty, fee, 0.0, rate) > -1e-9
+    back, hit_back = ratchet_stop(
+        "long", avg_price=avg, peak=peak, price=eb,
+        stored_stop=stop, lock_ratio=0.65, even_break=eb,
+    )
+    assert back >= eb
+    assert hit_back is True
+
+
+def test_ratio_worse_than_breakeven_closes_at_breakeven_not_a_loss() -> None:
+    """잠금이 본전보다 나쁘면 본전에 둔다. 롱·숏 모두 손실 쪽 가격은 없다."""
+    eb_l = 60030.0
+    stop_l, hit_l = ratchet_stop(
+        "long", avg_price=60000, peak=60040, price=60040,
+        stored_stop=0, lock_ratio=0.1, even_break=eb_l,
+    )
+    assert stop_l == eb_l and hit_l is False
+    touched_l, hit_touch_l = ratchet_stop(
+        "long", avg_price=60000, peak=60040, price=eb_l,
+        stored_stop=stop_l, lock_ratio=0.1, even_break=eb_l,
+    )
+    assert touched_l == eb_l and hit_touch_l is True
+
+    eb_s = 59970.0
+    stop_s, hit_s = ratchet_stop(
+        "short", avg_price=60000, peak=59960, price=59960,
+        stored_stop=0, lock_ratio=0.1, even_break=eb_s,
+    )
+    assert stop_s == eb_s and hit_s is False
+    touched_s, hit_touch_s = ratchet_stop(
+        "short", avg_price=60000, peak=59960, price=eb_s,
+        stored_stop=stop_s, lock_ratio=0.1, even_break=eb_s,
+    )
+    assert touched_s == eb_s and hit_touch_s is True
+
+
+def test_moved_breakeven_does_not_leave_a_loss_side_stop() -> None:
+    """추가·펀딩으로 본전이 옛 스탑보다 이익 쪽으로 움직이면 그 손실 쪽 스탑을 유지하지 않는다."""
+    # 숏: 옛 스탑 59217 은 새 본전 59193 보다 위(손실). 가격은 그 사이에 있다.
+    stop_s, hit_s = ratchet_stop(
+        "short", avg_price=59333.0, peak=59155.0, price=59205.0,
+        stored_stop=59217.3006, lock_ratio=0.65, even_break=59193.8155,
+    )
+    assert stop_s <= 59193.8155
+    assert hit_s is True
+    assert protects_even_break("short", stop_s, 59193.8155)
+
+    # 롱: 옛 스탑 60100 은 새 본전 60140 보다 아래(손실).
+    stop_l, hit_l = ratchet_stop(
+        "long", avg_price=60000.0, peak=60200.0, price=60120.0,
+        stored_stop=60100.0, lock_ratio=0.65, even_break=60140.0,
+    )
+    assert stop_l >= 60140.0
+    assert hit_l is True
+    assert protects_even_break("long", stop_l, 60140.0)
+
+
+def test_add_keeps_tighter_lock_when_it_is_still_better_than_new_breakeven() -> None:
+    """추격 체결로 평균이 바뀌어도, 기존 잠금이 새 본전보다 이익이면 느슨해지지 않는다."""
+    old = 59188.7
+    new_eb = 59150.0
+    # 새 비율 스탑이 옛 잠금보다 아래(더 이익)면 그쪽으로 당긴다.
+    tighter, hit = ratchet_stop(
+        "short", avg_price=59220.0, peak=59000.0, price=59000.0,
+        stored_stop=old, lock_ratio=0.65, even_break=new_eb,
+    )
+    raw = 59220.0 - (59220.0 - 59000.0) * 0.65
+    assert tighter == pytest.approx(min(raw, new_eb, old))
+    assert tighter <= new_eb
+    assert tighter <= old
+    assert hit is False
+    # 새 계산이 더 느슨하면 옛 잠금을 유지한다.
+    kept, hit_kept = ratchet_stop(
+        "short", avg_price=59333.0, peak=59140.0, price=59140.0,
+        stored_stop=old, lock_ratio=0.65, even_break=59284.67,
+    )
+    assert kept == pytest.approx(old)
+    assert hit_kept is False
+
+
+def test_no_stop_until_price_has_cleared_fee_breakeven() -> None:
+    """본전을 못 넘긴 등락(진입 직후 수수료)에는 스탑을 만들지 않는다."""
+    assert ratchet_stop(
+        "long", avg_price=60000, peak=60020, price=60020,
+        stored_stop=0, lock_ratio=0.65, even_break=60050,
+    ) == (0.0, False)
+    assert ratchet_stop(
+        "short", avg_price=60000, peak=59980, price=59980,
+        stored_stop=0, lock_ratio=0.65, even_break=59950,
+    ) == (0.0, False)
+    assert not extreme_cleared_even_break("long", 60020, 60050)
+    assert not extreme_cleared_even_break("short", 59980, 59950)
