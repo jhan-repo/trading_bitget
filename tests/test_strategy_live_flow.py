@@ -118,7 +118,7 @@ def test_entry_is_real_order_and_stop_waits_then_exits_and_reenters(env) -> None
 
             # 1) 대시보드에서 롱 선택 → 실제 시장가 주문이 거래소로 나간다
             shared.update_state(cmd_start_long=True)
-            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            await _wait_for(lambda: rest.pos["long"][0] > 0 and not strat._entry_inflight)
             assert rest.calls[0]["type"] == "market" and rest.calls[0]["side"] == "buy"
             assert rest.calls[0]["hold"] == "long" and rest.calls[0]["trade"] == "open"
             assert strat._tracker.long_qty == pytest.approx(0.01)
@@ -290,8 +290,33 @@ def test_dashboard_margin_mode_is_applied_before_entry(env) -> None:
     asyncio.run(scenario())
 
 
-def test_margin_mode_failure_blocks_entry(env) -> None:
-    """모드가 바뀌지 않으면(포지션 보유 등) 다른 모드로 몰래 진입하지 않는다."""
+def test_entry_leverage_overrides_config(env) -> None:
+    """매매 페이지에서 고른 레버리지를 진입 전에 거래소와 전략에 반영한다."""
+    async def scenario() -> None:
+        await db.init(str(env / "t8b.db"))
+        rest = _margin_rest("isolated")
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_margin_mode="isolated", cmd_leverage=8,
+                                cmd_investment_usdt=250.0, cmd_start_long=True)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert rest.mm_calls == [(8, "isolated")]
+            assert strat.leverage == 8 and strat.investment == pytest.approx(250.0)
+            assert shared.get_state().leverage == 8
+            assert strat._long_grid.leverage == 8
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_margin_readback_mismatch_still_enters_once(env) -> None:
+    """설정 조회가 교차로 남아도 레버리지 요청이 성공하면 한 번만 진입한다."""
     async def scenario() -> None:
         await db.init(str(env / "t9.db"))
         rest = _margin_rest("crossed", stuck=True)
@@ -300,10 +325,37 @@ def test_margin_mode_failure_blocks_entry(env) -> None:
         try:
             await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
             shared.update_state(cmd_margin_mode="isolated", cmd_start_long=True)
-            await _wait_for(lambda: "바꾸지 못했습니다" in shared.get_state().last_error)
-            await asyncio.sleep(0.5)
+            await _wait_for(lambda: rest.pos["long"][0] > 0)
+            assert len(rest.mm_calls) == 1
+            assert rest.calls[0]["trade"] == "open"
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_leverage_rejection_blocks_entry(env) -> None:
+    async def scenario() -> None:
+        await db.init(str(env / "t9b.db"))
+        rest = _margin_rest("crossed", stuck=True)
+
+        async def set_leverage(symbol, lev, mm=None):
+            rest.mm_calls.append((lev, mm))
+            return False
+
+        rest.set_leverage = set_leverage  # type: ignore[method-assign]
+        strat = GridMartingaleStrategy(_config(rest))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            shared.update_state(cmd_margin_mode="isolated", cmd_start_long=True)
+            await _wait_for(lambda: "거부" in shared.get_state().last_error)
+            await asyncio.sleep(0.3)
             assert len(rest.calls) == 0 and strat._awaiting_entry
-            assert len(rest.mm_calls) == 1            # 같은 명령을 무한 재시도하지 않는다
+            assert len(rest.mm_calls) == 1
         finally:
             strat.is_active = False
             task.cancel()
@@ -319,9 +371,11 @@ def test_margin_mode_command_travels_over_ui_bridge(tmp_path, monkeypatch) -> No
     monkeypatch.setenv("TRADING_PROFILE", "demo")
     path = tmp_path / "cmd.json"
     monkeypatch.setattr(instance, "cmd_file", lambda profile: path)
-    shared.update_state(cmd_start_long=True, cmd_margin_mode="cross")
+    shared.update_state(cmd_start_long=True, cmd_margin_mode="cross", cmd_leverage=10)
     import json
-    assert json.loads(path.read_text()) == {"cmd_start_long": True, "cmd_margin_mode": "crossed"}
+    assert json.loads(path.read_text()) == {
+        "cmd_start_long": True, "cmd_margin_mode": "crossed", "cmd_leverage": 10,
+    }
     assert shared.normalize_margin_mode("Isolated") == "isolated"
     assert shared.normalize_margin_mode("zzz") == ""
 

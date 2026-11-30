@@ -48,7 +48,7 @@ def render_sidebar_status() -> None:
         if s.symbol:
             st.caption(f"종목: {s.symbol}")
 
-        st.metric("현재가", f"${s.last_price:,.4f}" if s.last_price else "-")
+        st.metric("현재가", f"{s.last_price:,.4f}" if s.last_price else "-")
         st.metric(
             "바스켓 P&L",
             f"{s.basket_pnl:+.2f} USDT" if s.last_price else "-",
@@ -73,10 +73,10 @@ _ui = Path(__file__).parent
 pg = st.navigation(
     [
         st.Page(_ui / "home.py", title="홈", icon="📈", default=True),
+        st.Page(_ui / "views" / "trade.py", title="매매", icon="💹"),
         st.Page(_ui / "views" / "dashboard.py", title="대시보드", icon="📊"),
         st.Page(_ui / "views" / "settings.py", title="설정", icon="⚙️"),
         st.Page(_ui / "views" / "backtest.py", title="백테스트", icon="🔬"),
-        st.Page(_ui / "views" / "statistics.py", title="통계", icon="📈"),
     ]
 )
 pg.run()

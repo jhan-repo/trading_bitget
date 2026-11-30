@@ -305,24 +305,30 @@ async def engine_main() -> None:
             )
         raise ValueError(
             f"{inst.label(environment)} 환경에 심볼이 없습니다: {symbol}\n"
-            f"[⚙ 설정 → 종목·계정]에서 종목을 바꾸세요 ({CONFIG_PATH.name}).{hint}"
+            f"[매매] 페이지에서 종목을 저장한 뒤 엔진을 다시 시작하세요 ({CONFIG_PATH.name}).{hint}"
         )
     # 헤지 모드 + 마진 모드 + 레버리지를 거래소에 적용 (실패하면 로그에 경고가 남는다)
     await rest.set_position_mode(symbol, hedge=True)
     await rest.set_margin_mode(symbol, margin_mode)
-    await rest.set_leverage(symbol, leverage, margin_mode)
+    lev_ok = await rest.set_leverage(symbol, leverage, margin_mode)
     # 설정 요청이 실제로 반영됐는지 거래소 값을 다시 읽어 확인한다 (UTA 는 요청 누락 시 조용히 교차가 된다)
     actual_mm = await rest.fetch_margin_mode(symbol)
     logger.info(
         "계정 모드: hedge · margin 요청=%s · 거래소 실제=%s · leverage=%dx",
         rest.margin_mode, actual_mm or "확인 불가", leverage,
     )
-    if actual_mm and actual_mm != rest.margin_mode:
-        warn = (f"마진 모드가 설정({rest.margin_mode})과 다르게 {actual_mm} 입니다. "
-                "포지션·미체결 주문이 있으면 거래소가 변경을 거부합니다 — 모두 정리한 뒤 엔진을 다시 시작하세요.")
+    if not lev_ok:
+        warn = (f"레버리지 {leverage}x · 마진 모드 {rest.margin_mode} 설정을 거래소가 거부했습니다. "
+                "로그의 Bitget 응답을 확인하세요.")
         logger.warning("%s", warn)
         from ui.state import set_error
         set_error(warn)
+    elif actual_mm and actual_mm != rest.margin_mode:
+        logger.warning(
+            "마진 모드 조회값은 %s 입니다. 설정 요청(%s)은 접수됐고, "
+            "주문에는 %s 를 실어 보냅니다.",
+            actual_mm, rest.margin_mode, rest.margin_mode,
+        )
     update_state(margin_mode=actual_mm or "")
 
     ws = BitgetWS(

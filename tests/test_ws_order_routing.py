@@ -85,8 +85,8 @@ def test_ws_is_used_when_ready_and_request_is_correct(env) -> None:
     category, args = ws.calls[0]
     assert category == "usdt-futures"
     assert args == {"symbol": "BTCUSDT", "orderType": "limit", "qty": "0.0100", "side": "sell",
-                    "posSide": "short", "clientOid": "tb_x1", "price": "60000.0",
-                    "timeInForce": "post_only"}
+                    "posSide": "short", "marginMode": "isolated", "clientOid": "tb_x1",
+                    "price": "60000.0", "timeInForce": "post_only"}
     assert o["order_id"] == "W1" and o["client_oid"] == "tb_x1"
     assert o["status"] == "new" and o["hold_side"] == "short" and o["trade_side"] == "open"
     assert o["is_maker"] is True and o["price"] == 60000.0 and o["qty"] == 0.01

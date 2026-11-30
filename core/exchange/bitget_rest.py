@@ -337,6 +337,7 @@ class BitgetRest:
                 "qty": str(qty_s),
                 "side": side,
                 "posSide": hold_side,          # 헤지 모드: 방향을 명시 (청산 = 반대 side + 같은 posSide)
+                "marginMode": self.margin_mode,  # 생략하면 UTA 는 교차로 접수한다
                 "clientOid": client_oid,
             }
             price_s: Optional[str] = None
@@ -391,7 +392,10 @@ class BitgetRest:
         self, symbol: str, side: str, order_type: str, qty: float, price: Optional[float],
         tif: str, hold_side: str, trade_side: str, reduce_only: bool, client_oid: Optional[str],
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"hedged": True}   # 헤지 모드
+        params: Dict[str, Any] = {
+            "hedged": True,                  # 헤지 모드
+            "marginMode": self.margin_mode,  # 생략하면 UTA 는 교차로 접수한다
+        }
         if trade_side == "close" or reduce_only:
             params["reduceOnly"] = True
         if tif == "post_only":
@@ -448,34 +452,83 @@ class BitgetRest:
 
     # ── 계정 설정 ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _normalize_margin_mode(margin_mode: Optional[str]) -> str:
+        mm = (margin_mode or "isolated").lower()
+        return "crossed" if mm in ("cross", "crossed") else "isolated"
+
+    def _futures_symbol_id(self, symbol: str) -> str:
+        markets = getattr(self._exchange, "markets", None) or {}
+        found = markets.get(symbol) or {}
+        if found.get("id"):
+            return str(found["id"])
+        market_fn = getattr(self._exchange, "market", None)
+        if market_fn is not None:
+            try:
+                return str(market_fn(symbol)["id"])
+            except Exception:
+                pass
+        return symbol.split(":")[0].replace("/", "")
+
     async def set_margin_mode(self, symbol: str,
                               margin_mode: Optional[str] = None) -> bool:
         """격리/교차 마진 모드를 기억한다. UTA 는 별도의 마진 모드 변경 API 가 없어
         실제 적용은 `set_leverage` 의 marginMode 로 한다."""
-        mm = margin_mode or self.margin_mode
-        self.margin_mode = "isolated" if mm in ("isolated", "isolate") else "crossed"
+        self.margin_mode = self._normalize_margin_mode(margin_mode or self.margin_mode)
         return True
 
     async def set_leverage(self, symbol: str, leverage: int,
                            margin_mode: Optional[str] = None) -> bool:
-        mm = margin_mode or self.margin_mode or "isolated"
-        mm = "crossed" if mm in ("cross", "crossed") else "isolated"
+        mm = self._normalize_margin_mode(margin_mode or self.margin_mode)
         self.margin_mode = mm
-        ok = True
-        # UTA: set-leverage 의 marginMode 로 심볼별 격리/교차가 정해진다.
-        # marginMode 를 생략하면 교차(cross)가 기본이므로 반드시 명시해야 한다.
-        # 격리 + 헤지 모드에서는 방향(posSide)별로 따로 설정한다.
-        sides = ("long", "short") if mm == "isolated" else ("long",)
-        for hold_side in sides:
+        # ccxt set_leverage 는 coin=USDT 를 같이 넣는다. 그러면 선물 심볼 마진 모드가
+        # 바뀌지 않고 성공만 돌아온다. 헤지에서 posSide 만 나누면
+        # 25200 afterLong/afterShort none 이다.
+        # 같은 배수면 leverage + marginMode 한 요청이 맞고, 거래소가 양쪽 레버리지를
+        # 요구할 때만 long/short 를 다시 보낸다.
+        lev = str(int(leverage))
+        symbol_id = self._futures_symbol_id(symbol)
+        base = {
+            "category": "USDT-FUTURES",
+            "symbol": symbol_id,
+            "marginMode": mm,
+            "leverage": lev,
+        }
+        bodies = [base]
+        if mm == "isolated":
+            bodies.append({**base, "longLeverage": lev, "shortLeverage": lev})
+        post = getattr(self._exchange, "privateUtaPostV3AccountSetLeverage", None)
+        if post is None:
+            self._warn(f"레버리지 설정 실패({lev}x, {mm}): UTA set-leverage 를 호출할 수 없습니다")
+            return False
+        accepted = False
+        last = ""
+        for body in bodies:
             try:
-                params = {"marginMode": mm}
-                if mm == "isolated":
-                    params["posSide"] = hold_side
-                await self._exchange.set_leverage(leverage, symbol, params)
+                res = await post(body)
             except Exception as exc:
-                ok = False
-                self._warn(f"레버리지 설정 실패({hold_side} {leverage}x): {exc}")
-        return ok
+                last = str(exc)
+                self._warn(f"레버리지 설정 실패({lev}x, {mm}): {exc}")
+                if accepted:
+                    return True
+                if "25200" in last or "afterLong" in last or "afterShort" in last:
+                    continue
+                return False
+            code = str((res or {}).get("code") or "00000")
+            if code not in ("00000", "0"):
+                last = str(res)
+                self._warn(f"레버리지 설정 실패({lev}x, {mm}): {res}")
+                if accepted:
+                    return True
+                if code == "25200":
+                    continue
+                return False
+            accepted = True
+            actual = await self.fetch_margin_mode(symbol)
+            if actual in (None, mm):
+                return True
+        # 심볼 설정 조회가 그대로여도 요청 자체는 통과했다. 주문에 marginMode 를 싣는다.
+        return accepted
 
     async def fetch_margin_mode(self, symbol: str) -> Optional[str]:
         """거래소에 실제로 설정된 심볼의 마진 모드('isolated'|'crossed'). 못 구하면 None."""

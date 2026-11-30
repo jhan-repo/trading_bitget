@@ -86,7 +86,7 @@
 
 ## 주문 파라미터 (hedge_mode)
 
-UTA(v3) 형식. 마진 모드는 주문이 아니라 레버리지 설정(`set-leverage`)에서 정한다.
+UTA(v3) 형식. 마진 모드는 `set-leverage`의 `marginMode`로 정하고, 2026-05 이후 주문에 `marginMode`가 없으면 교차로 접수되므로 주문에도 같은 값을 싣는다.
 
 ```python
 # 롱 추가 진입 (Maker 보장)

@@ -113,6 +113,8 @@ class SharedState:
     cmd_start_long: bool = False
     cmd_start_short: bool = False
     cmd_first_entry_usdt: float = 0.0   # 시작 명령과 함께 오는 첫 진입 금액(USDT). 0 = 지정 없음
+    cmd_investment_usdt: float = 0.0    # 시작 명령과 함께 오는 투자금(USDT). 0 = 변경 없음
+    cmd_leverage: int = 0               # 시작 명령과 함께 오는 레버리지. 0 = 변경 없음
     cmd_margin_mode: str = ""           # 시작 명령과 함께 오는 마진 모드 isolated|crossed. '' = 변경 없음
     cmd_auto_reentry: str = ""          # 자동 재진입 on|off. '' = 변경 없음
 
@@ -135,7 +137,8 @@ _CMD_KEYS = (
     "cmd_close_long", "cmd_close_short",
     "cmd_start_long", "cmd_start_short",
 )
-_CMD_VALUE_KEYS = ("cmd_first_entry_usdt",)   # 값을 싣는 명령 (0 이하는 무시)
+_CMD_VALUE_KEYS = ("cmd_first_entry_usdt", "cmd_investment_usdt")  # 값을 싣는 명령 (0 이하는 무시)
+_CMD_INT_KEYS = ("cmd_leverage",)     # 정수 값을 싣는 명령 (0 이하는 무시)
 _CMD_STR_KEYS = ("cmd_margin_mode", "cmd_auto_reentry")  # 문자열 값을 싣는 명령 (빈 값은 무시)
 
 
@@ -157,6 +160,15 @@ def normalize_on_off(value: Any) -> str:
     if v in ("off", "0", "false", "no"):
         return "off"
     return ""
+
+
+def _cmd_int(value: Any) -> int:
+    """양수 정수 명령. 그 외는 0."""
+    try:
+        v = int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
 
 
 def _normalize_cmd_str(key: str, value: Any) -> str:
@@ -222,6 +234,10 @@ def _apply_commands() -> None:
                 continue
             if v > 0:
                 setattr(_state, k, v)
+        for k in _CMD_INT_KEYS:
+            v_int = _cmd_int(cmds.get(k))
+            if v_int > 0:
+                setattr(_state, k, v_int)
         for k in _CMD_STR_KEYS:
             v = _normalize_cmd_str(k, cmds.get(k))
             if v:
@@ -303,6 +319,10 @@ def update_state(**kwargs: Any) -> None:
                 continue
             if v > 0:
                 cmds[k] = v
+        for k in _CMD_INT_KEYS:
+            v_int = _cmd_int(kwargs.get(k))
+            if v_int > 0:
+                cmds[k] = v_int
         for k in _CMD_STR_KEYS:
             v = _normalize_cmd_str(k, kwargs.get(k))
             if v:

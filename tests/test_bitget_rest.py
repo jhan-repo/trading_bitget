@@ -62,7 +62,7 @@ def test_close_uses_hedged_reduce_only_without_margin_mode() -> None:
                               hold_side="long", trade_side="close", client_oid="tb_1"))
     p = ex.created["params"]
     assert p["hedged"] is True and p["reduceOnly"] is True and p["clientOrderId"] == "tb_1"
-    assert "marginMode" not in p                          # UTA 는 주문에 마진 모드를 싣지 않는다
+    assert p["marginMode"] == "isolated"                  # 생략하면 UTA 가 교차로 접수한다
     assert "tradeSide" not in p and "holdSide" not in p   # ccxt 가 변환한다
     assert ex.created["price"] is None
 
@@ -72,7 +72,7 @@ def test_open_post_only_limit_has_no_reduce_only() -> None:
     asyncio.run(r.place_order("BTC/USDT:USDT", "buy", "limit", 0.01, price=59000.0,
                               tif="post_only", hold_side="long", trade_side="open"))
     p = ex.created["params"]
-    assert p["postOnly"] is True and "reduceOnly" not in p and "marginMode" not in p
+    assert p["postOnly"] is True and "reduceOnly" not in p and p["marginMode"] == "isolated"
     assert ex.created["price"] == 59000.0
 
 
@@ -81,11 +81,14 @@ class _LevEx(_Ex):
         super().__init__()
         self.lev_calls: list = []
         self.mode = mode
+        self.stick_on: str | None = None
         self.markets = {"BTC/USDT:USDT": {"id": "BTCUSDT"}}
 
-    async def set_leverage(self, leverage: Any, symbol: Any, params: Any = None) -> Dict[str, Any]:
-        self.lev_calls.append((leverage, symbol, dict(params or {})))
-        return {}
+    async def privateUtaPostV3AccountSetLeverage(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        self.lev_calls.append(dict(body))
+        if self.stick_on is None or self.stick_on in body:
+            self.mode = str(body.get("marginMode") or self.mode)
+        return {"code": "00000", "msg": "success", "data": "success"}
 
     async def privateUtaGetV3AccountSettings(self) -> Dict[str, Any]:
         return {"data": {"symbolConfigList": [
@@ -93,16 +96,41 @@ class _LevEx(_Ex):
             {"category": "USDT-FUTURES", "symbol": "BTCUSDT", "marginMode": self.mode}]}}
 
 
-def test_set_leverage_sends_isolated_margin_mode_per_side() -> None:
-    """격리는 marginMode 를 명시해야 하고(생략 시 교차), 헤지 모드라 방향별로 따로 설정한다."""
+def test_set_leverage_sends_margin_mode_with_leverage_directly() -> None:
+    """coin 없이 marginMode+leverage 를 UTA set-leverage 로 보낸다."""
     r = BitgetRest("k", "s", "p", demo=True)
     ex = _LevEx()
     r._exchange = ex  # type: ignore[assignment]
     assert asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "isolated")) is True
-    assert [c[2] for c in ex.lev_calls] == [
-        {"marginMode": "isolated", "posSide": "long"},
-        {"marginMode": "isolated", "posSide": "short"},
-    ]
+    assert ex.lev_calls == [{
+        "category": "USDT-FUTURES",
+        "symbol": "BTCUSDT",
+        "marginMode": "isolated",
+        "leverage": "3",
+    }]
+
+
+def test_set_leverage_retries_with_both_sides_when_mode_stays_crossed() -> None:
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _LevEx()
+    ex.stick_on = "longLeverage"
+    r._exchange = ex  # type: ignore[assignment]
+    assert asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "isolated")) is True
+    assert "longLeverage" not in ex.lev_calls[0]
+    assert ex.lev_calls[1]["longLeverage"] == "3"
+    assert ex.lev_calls[1]["shortLeverage"] == "3"
+    assert ex.mode == "isolated"
+
+
+def test_set_leverage_accepts_when_settings_stay_crossed() -> None:
+    """설정 조회가 안 바뀌어도 요청이 성공하면 주문에 모드를 실을 수 있게 통과시킨다."""
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _LevEx()
+    ex.stick_on = "never"
+    r._exchange = ex  # type: ignore[assignment]
+    assert asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "isolated")) is True
+    assert len(ex.lev_calls) == 2
+    assert ex.mode == "crossed"
 
 
 def test_set_leverage_crossed_single_call() -> None:
@@ -110,7 +138,12 @@ def test_set_leverage_crossed_single_call() -> None:
     ex = _LevEx()
     r._exchange = ex  # type: ignore[assignment]
     asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "crossed"))
-    assert [c[2] for c in ex.lev_calls] == [{"marginMode": "crossed"}]
+    assert ex.lev_calls == [{
+        "category": "USDT-FUTURES",
+        "symbol": "BTCUSDT",
+        "marginMode": "crossed",
+        "leverage": "3",
+    }]
 
 
 def test_set_margin_mode_only_normalizes_and_remembers() -> None:

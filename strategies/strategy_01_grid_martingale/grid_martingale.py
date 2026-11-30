@@ -139,6 +139,8 @@ class GridMartingaleStrategy(BaseStrategy):
         self._sync_busy: bool = False
         self._basket_open: bool = False
         self._cycling: bool = False          # 바스켓 청산/재시작 진행 중 (재진입 방지)
+        self._closing_side: bool = False     # 우리 청산 주문이 거래소에 먼저 반영되는 동안
+        self._commit_depth: int = 0          # 체결 반영 중에는 틱이 청산·재진입을 끼워 넣지 않는다
         self._entry_inflight: bool = False   # 첫 진입 주문 진행 중 (수량 반영 전 재시작 방지)
         self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
         self._last_fill_ts: float = 0.0
@@ -229,7 +231,7 @@ class GridMartingaleStrategy(BaseStrategy):
             f"[{self.symbol}] 전략 준비 (실주문) leverage={self.leverage}x "
             f"{first} x{self.lot_multiplier} interval={self.base_interval*100:.1f}% "
             + ("— Bitget 기존 포지션을 인수했습니다" if adopted
-               else "— Bitget 포지션 없음, 대시보드에서 첫 진입 방향을 고르면 진입합니다"),
+               else "— Bitget 포지션 없음, 매매 페이지에서 첫 진입 방향을 고르면 진입합니다"),
             "Strategy01"
         )
         await self._supervisor()
@@ -314,7 +316,7 @@ class GridMartingaleStrategy(BaseStrategy):
 
         # 운영 중 Bitget 에서 외부 청산되면 사이클을 끝내고 대기로 전환
         if (became_flat and not self._awaiting_entry and not self._cycling
-                and reason != "start"):
+                and not self._closing_side and reason != "start"):
             async_logger.warning(
                 f"[{self.symbol}] Bitget 포지션이 사라짐 ({reason or 'sync'}) "
                 f"— 외부 청산으로 간주, 대시보드 대기로 전환",
@@ -419,7 +421,18 @@ class GridMartingaleStrategy(BaseStrategy):
                 return
             amount = float(getattr(st, "cmd_first_entry_usdt", 0.0) or 0.0)
             req_mm = shared.normalize_margin_mode(getattr(st, "cmd_margin_mode", ""))
-            shared.update_state(cmd_first_entry_usdt=0.0, cmd_margin_mode="")
+            req_lev = int(getattr(st, "cmd_leverage", 0) or 0)
+            req_inv = float(getattr(st, "cmd_investment_usdt", 0.0) or 0.0)
+            shared.update_state(
+                cmd_first_entry_usdt=0.0, cmd_margin_mode="",
+                cmd_leverage=0, cmd_investment_usdt=0.0,
+            )
+            if req_lev > 0:
+                self._use_leverage(req_lev)
+            if req_inv > 0:
+                self.investment = req_inv
+                if self._tracker is not None:
+                    self._tracker.investment_usdt = req_inv
             if req_mm and not await self._apply_margin_mode(req_mm):
                 # 마진 모드를 바꾸지 못하면 의도와 다른 모드로 진입하지 않는다 (명령은 소진하고 다시 대기)
                 shared.update_state(cmd_start_long=False, cmd_start_short=False)
@@ -429,34 +442,49 @@ class GridMartingaleStrategy(BaseStrategy):
                 shared.update_state(first_entry_usdt=amount)
             await self._begin_entry(direction)
 
+    def _use_leverage(self, leverage: int) -> None:
+        """진입 직전에 고른 레버리지를 그리드·손실률 계산에 반영한다."""
+        self.leverage = max(1, int(leverage))
+        if self._tracker is not None:
+            self._tracker.leverage = self.leverage
+        if self._long_grid is not None:
+            self._long_grid.leverage = self.leverage
+        if self._short_grid is not None:
+            self._short_grid.leverage = self.leverage
+
     async def _apply_margin_mode(self, mm: str) -> bool:
-        """대시보드에서 고른 마진 모드(isolated|crossed)를 거래소에 적용하고 실제 값으로 확인한다."""
+        """매매 페이지에서 고른 마진 모드와 레버리지를 거래소에 적용하고 실제 값으로 확인한다."""
         rest = self._rest
         fetch = getattr(rest, "fetch_margin_mode", None)
         label = "격리(isolated)" if mm == "isolated" else "교차(cross)"
+        lev_ok = True
         try:
-            cur = await fetch(self.symbol) if fetch else None
-            if cur == mm:
-                shared.update_state(margin_mode=mm)
-                return True
             if hasattr(rest, "set_margin_mode"):
                 await rest.set_margin_mode(self.symbol, mm)
             if hasattr(rest, "set_leverage"):
-                await rest.set_leverage(self.symbol, self.leverage, mm)
+                lev_ok = await rest.set_leverage(self.symbol, self.leverage, mm)
+                lev_ok = lev_ok is not False
             after = await fetch(self.symbol) if fetch else None
         except Exception as exc:
             msg = f"[{self.symbol}] 마진 모드 {label} 설정 실패: {exc}"
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
             return False
-        if after and after != mm:
-            msg = (f"[{self.symbol}] 마진 모드를 {label}로 바꾸지 못했습니다 (현재 {after}). "
-                   "포지션·미체결 주문이 있으면 거래소가 변경을 거부합니다 — 정리한 뒤 다시 시도하세요.")
+        if not lev_ok:
+            msg = (f"[{self.symbol}] 레버리지 {self.leverage}x · {label} 설정을 거래소가 거부했습니다. "
+                   "로그의 Bitget 응답을 확인하세요. 포지션이 없어도 요청 형식이 맞지 않으면 거절됩니다.")
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
-            shared.update_state(margin_mode=after)
+            if after:
+                shared.update_state(margin_mode=after)
             return False
-        shared.update_state(margin_mode=after or mm)
+        if after and after != mm:
+            async_logger.warning(
+                f"[{self.symbol}] 레버리지 요청은 성공했지만 심볼 설정은 아직 {after} 입니다. "
+                f"주문에는 {label} 를 실어 진입합니다.",
+                "Strategy01",
+            )
+        shared.update_state(margin_mode=after or mm, leverage=self.leverage)
         async_logger.info(f"[{self.symbol}] 마진 모드 {label} 적용 (레버리지 {self.leverage}x)", "Strategy01")
         return True
 
@@ -603,10 +631,9 @@ class GridMartingaleStrategy(BaseStrategy):
         self.initial_direction = side
 
         if (side == "long" and not self.use_long) or (side == "short" and not self.use_short):
-            async_logger.warning(
-                f"[{self.symbol}] 사용 가능한 진입 방향이 없어 진입하지 않습니다",
-                "Strategy01",
-            )
+            msg = f"[{self.symbol}] 사용 가능한 진입 방향이 없어 진입하지 않습니다"
+            async_logger.warning(msg, "Strategy01")
+            shared.set_error(msg)
             return False
         if self.first_entry_usdt > 0:
             lot = self._lot_from_usdt(self.first_entry_usdt)
@@ -614,7 +641,9 @@ class GridMartingaleStrategy(BaseStrategy):
                 return False
             self.initial_lot = lot
         if not self.initial_lot or float(self.initial_lot) <= 0:
-            async_logger.error(f"[{self.symbol}] 최초 진입 랏(initial_lot)이 설정되지 않았습니다", "Strategy01")
+            msg = f"[{self.symbol}] 최초 진입 랏(initial_lot)이 설정되지 않아 진입하지 못했습니다"
+            async_logger.error(msg, "Strategy01")
+            shared.set_error(msg)
             return False
 
         order = await self._safe_open(side, float(self.initial_lot), None, False)
@@ -624,10 +653,10 @@ class GridMartingaleStrategy(BaseStrategy):
 
         held = (self._tracker.long_qty if side == "long" else self._tracker.short_qty) if self._tracker else 0.0
         if held <= 0:
-            async_logger.error(
-                f"[{self.symbol}] 최초 진입 주문이 체결되지 않았습니다 (status={order.get('status')})",
-                "Strategy01",
-            )
+            msg = (f"[{self.symbol}] 최초 진입 주문이 체결되지 않았습니다 "
+                   f"(status={order.get('status')})")
+            async_logger.error(msg, "Strategy01")
+            shared.set_error(msg)
             return False
         async_logger.info(
             f"[{self.symbol}] 최초 진입 방향={side} lot={self.initial_lot} "
@@ -640,6 +669,7 @@ class GridMartingaleStrategy(BaseStrategy):
                          maker: bool) -> Optional[Dict[str, Any]]:
         """진입 주문. 거래소 오류는 로그/상태로 남기고 엔진은 계속 돈다."""
         if not self._order_mgr:
+            shared.set_error(f"{side} 진입 주문 실패: 주문 모듈이 준비되지 않았습니다")
             return None
         try:
             if side == "long":
@@ -707,6 +737,14 @@ class GridMartingaleStrategy(BaseStrategy):
             if order_id in self._seen_order_ids:
                 return
             self._seen_order_ids.add(order_id)
+        self._commit_depth += 1
+        try:
+            await self._apply_fill(order)
+        finally:
+            self._commit_depth -= 1
+
+    async def _apply_fill(self, order: Dict[str, Any]) -> None:
+        order_id = str(order.get("order_id") or "")
         if not self._tracker or not self._order_mgr:
             return
 
@@ -755,8 +793,11 @@ class GridMartingaleStrategy(BaseStrategy):
         from ui.state import append_order
         append_order(order)
 
-        # 텔레그램 알림
+        # 텔레그램 알림. 진입이 체결되면 직전 진입 실패 안내는 지운다.
         if trade_side == "open":
+            err = shared.get_state().last_error or ""
+            if "진입" in err:
+                shared.update_state(last_error="", last_error_time=0.0)
             from notifier import telegram_notifier
             telegram_notifier.notify_entry(order, shared.get_state())
 
@@ -795,6 +836,10 @@ class GridMartingaleStrategy(BaseStrategy):
             self._last_ticker_price = price
             # 대기 중에도 Bitget 동기화 결과를 대시보드에 계속 반영
             self._tracker.calculate_pnl(price)
+
+        # 체결 기록(DB)이 끝나기 전에 같은 포지션을 청산하면 재진입이 원주문과 겹친다.
+        while self._commit_depth > 0:
+            await asyncio.sleep(0)
 
         if self._awaiting_entry:
             return
@@ -1025,17 +1070,23 @@ class GridMartingaleStrategy(BaseStrategy):
         close_qty = round(close_qty, 8)
         if close_qty <= 0:
             return
+        # 체결 응답 전에 거래소 포지션이 먼저 0 이 된다. 그 사이 동기화가
+        # 우리 청산을 외부 청산으로 보면 자동 재진입이 끊긴다.
+        self._closing_side = True
         try:
-            if side == "long":
-                order = await self._order_mgr.close_long(close_qty, None, use_maker=False)
-            else:
-                order = await self._order_mgr.close_short(close_qty, None, use_maker=False)
-        except Exception as exc:
-            shared.set_error(f"{side} 청산 주문 실패: {exc}")
-            # 같은 틱에서 계속 재시도하지 않도록 스탑 상태를 유지한 채 다음 봉에 재확인
-            await self._sync_positions(force=True)
-            return
-        await self._commit(order)
+            try:
+                if side == "long":
+                    order = await self._order_mgr.close_long(close_qty, None, use_maker=False)
+                else:
+                    order = await self._order_mgr.close_short(close_qty, None, use_maker=False)
+            except Exception as exc:
+                shared.set_error(f"{side} 청산 주문 실패: {exc}")
+                # 같은 틱에서 계속 재시도하지 않도록 스탑 상태를 유지한 채 다음 봉에 재확인
+                await self._sync_positions(force=True)
+                return
+            await self._commit(order)
+        finally:
+            self._closing_side = False
 
     # ── 그리드 로직 ───────────────────────────────────────────────────────────
 
@@ -1188,7 +1239,9 @@ class GridMartingaleStrategy(BaseStrategy):
             order = await self._safe_open(side, lot, limit, limit is not None)
             await self._commit(order)
         except Exception as exc:
-            async_logger.error(f"[{self.symbol}] 그리드 {side} 진입 오류: {exc}", "Strategy01")
+            msg = f"[{self.symbol}] 그리드 {side} 진입 오류: {exc}"
+            async_logger.error(msg, "Strategy01")
+            shared.set_error(msg)
         finally:
             self._grid_busy[side] = False
             self._grid_next_try[side] = time.time() + _GRID_RETRY_SEC
@@ -1254,7 +1307,7 @@ class GridMartingaleStrategy(BaseStrategy):
 
     async def _maybe_start_new_cycle(self) -> None:
         """롱·숏이 모두 정리됐다면 바스켓을 마감하고 새 사이클로 재진입한다."""
-        if self._cycling or self._awaiting_entry or not self._tracker:
+        if self._cycling or self._awaiting_entry or self._entry_inflight or not self._tracker:
             return
         if not self._tracker.is_flat:
             return
@@ -1310,7 +1363,7 @@ class GridMartingaleStrategy(BaseStrategy):
             if restart and (cur.is_paused or not getattr(cur, "auto_reentry", True)):
                 if not getattr(cur, "auto_reentry", True):
                     async_logger.info(
-                        f"[{self.symbol}] 청산 후 자동 재진입 OFF — 대시보드에서 방향을 고를 때까지 대기",
+                        f"[{self.symbol}] 청산 후 자동 재진입 OFF — 매매 페이지에서 방향을 고를 때까지 대기",
                         "Strategy01",
                     )
                 restart = False

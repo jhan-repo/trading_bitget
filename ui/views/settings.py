@@ -2,8 +2,6 @@
 설정 — API 키·전략 파라미터 설정
 """
 import streamlit as st
-import yaml
-from pathlib import Path
 
 from utils import instance as inst
 
@@ -13,7 +11,8 @@ st.title("⚙️ 설정")
 st.caption(
     f"**{inst.badge(PROFILE)} 인스턴스** 전용 설정입니다 — "
     f"`{inst.settings_path(PROFILE).name}` · 다른 모드 설정과 서로 영향이 없습니다. "
-    "저장 후 해당 모드를 **중지 → 시작**해야 반영됩니다."
+    "저장 후 해당 모드를 **중지 → 시작**해야 반영됩니다. "
+    "종목·레버리지·마진 모드·투자금은 **매매** 페이지에서 진입할 때 정합니다."
 )
 
 
@@ -27,8 +26,8 @@ def save_config(cfg: dict):
 
 cfg = load_config()
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
-    ["🔑 API", "📌 종목·계정", "⏱ 타임프레임", "📐 그리드·마틴게일", "🛡 리스크", "📱 텔레그램"]
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["🔑 API", "⏱ 타임프레임", "📐 그리드·마틴게일", "🛡 리스크", "📱 텔레그램"]
 )
 
 # ── 탭1: API ─────────────────────────────────────────────────────────────────
@@ -195,160 +194,8 @@ with tab1:
             st.success("삭제 완료")
             st.rerun()
 
-# ── 탭2: 종목·계정 ────────────────────────────────────────────────────────────
+# ── 탭2: 타임프레임 ───────────────────────────────────────────────────────────
 with tab2:
-    st.subheader("종목 및 계정 설정")
-    t = cfg.get("trading", {})
-    environment = PROFILE            # 이 인스턴스의 모드 (live | demo)
-    demo = PROFILE == "demo"
-
-    # ① 유형 먼저 선택
-    st.markdown("**① 상품 유형**")
-    _inst = t.get("instrument_type", "futures")
-    if _inst not in ("futures", "cfd"):
-        _inst = "futures"
-    inst_type = st.radio(
-        "유형 선택",
-        ["futures", "cfd"],
-        index=0 if _inst == "futures" else 1,
-        horizontal=True,
-        format_func=lambda x: "📈 USDT 무기한 선물" if x == "futures" else "📉 CFD / TradFi",
-        help="종목을 고르기 전에 유형을 먼저 선택하세요.",
-    )
-    if inst_type == "cfd":
-        st.caption("CFD도 Bitget에서는 대부분 USDT perp 형태로 상장됩니다. 검색 목록은 선물과 동일 소스입니다.")
-
-    from utils.exchange_env import env_badge, env_label
-    st.caption(
-        f"이 인스턴스: **{env_badge(environment)}** — "
-        f"여기서 바꾼 종목·수치는 이 모드에만 적용됩니다 "
-        f"(다른 모드는 영향 없음)."
-    )
-
-    # 마켓 캐시 (환경 demo/live 변경 시 재로드)
-    @st.cache_data(ttl=600, show_spinner="Bitget 종목 목록 불러오는 중...")
-    def _cached_markets(_demo: bool) -> list:
-        from utils.markets import load_usdt_swap_markets
-        return load_usdt_swap_markets(demo=_demo)
-
-    try:
-        market_list = _cached_markets(demo)
-        st.caption(f"검색 가능 종목: {len(market_list)}개 (USDT swap · {env_label(environment)})")
-    except Exception as e:
-        market_list = []
-        st.warning(f"종목 목록 로드 실패: {e} — 직접 입력은 가능합니다.")
-
-    # ② 종목 검색 (2자 이상)
-    st.markdown("**② 종목 검색·선택**")
-    if "selected_symbol" not in st.session_state:
-        st.session_state["selected_symbol"] = t.get("symbol", "TQQQ")
-
-    query = st.text_input(
-        "검색어 (2자 이상)",
-        value="",
-        placeholder="예: TQ, BTC, ETH, NVDA ...",
-        key="symbol_search_q",
-    )
-
-    from utils.markets import search_markets
-    from utils.symbol import to_ccxt_symbol, to_display_symbol
-
-    hits = search_markets(
-        query,
-        instrument_type=inst_type,
-        demo=demo,
-        limit=25,
-        markets_cache=market_list or None,
-    )
-
-    if len((query or "").strip()) >= 2:
-        if hits:
-            st.markdown("검색 결과 — 클릭하여 선택:")
-            # 최대 8개씩 버튼 그리드
-            cols = st.columns(4)
-            for i, m in enumerate(hits[:20]):
-                label = m["base"] or to_display_symbol(m["symbol"])
-                with cols[i % 4]:
-                    if st.button(
-                        f"{label}",
-                        key=f"pick_{m['symbol']}",
-                        help=m["symbol"],
-                        use_container_width=True,
-                    ):
-                        st.session_state["selected_symbol"] = label
-                        st.rerun()
-            with st.expander("상세 심볼 보기"):
-                for m in hits[:20]:
-                    st.text(f"{m['base']:8}  {m['symbol']}")
-        else:
-            st.info("일치하는 종목이 없습니다. 다른 검색어를 입력하거나 아래에 직접 입력하세요.")
-
-    symbol = st.text_input(
-        "선택된 종목",
-        value=st.session_state.get("selected_symbol", t.get("symbol", "TQQQ")),
-        key="symbol_final",
-        help="검색에서 고르거나 직접 입력 (예: TQQQ, BTC)",
-    )
-    st.session_state["selected_symbol"] = symbol
-
-    if symbol:
-        try:
-            st.success(f"거래 심볼: **{to_ccxt_symbol(symbol)}**  ·  유형: **{inst_type}**")
-        except Exception as e:
-            st.error(str(e))
-
-    st.divider()
-    leverage = st.slider("레버리지", 1, 100, int(t.get("leverage", 10)))
-    _mm_raw = str(t.get("margin_mode", "isolated")).lower()
-    _mm_idx = 0 if _mm_raw in ("isolated", "isolate", "") else 1
-    margin_mode = st.radio(
-        "마진 모드",
-        ["isolated", "cross"],
-        index=_mm_idx,
-        horizontal=True,
-        format_func=lambda x: "격리 (isolated)" if x == "isolated" else "교차 (cross)",
-        help="기본값: 격리 마진. 엔진 시작 시 거래소에 적용됩니다.",
-    )
-    investment = st.number_input("투자금 (USDT)", min_value=10.0,
-                                  value=float(t.get("investment_usdt", 100.0)), step=10.0)
-    st.caption("첫 진입 방향은 여기에 저장하지 않습니다. 대시보드에서 시작할 때 롱/숏을 고르고, 이후 자동 재진입은 방향판단 TF 추세를 따릅니다.")
-    st.info(
-        f"주문은 항상 실제 Bitget **{env_label(environment)}** 계정으로 전송됩니다 "
-        "(수수료·체결내역은 거래소 기준). 선물 주문 쓰기 권한이 있는 API 키가 필요합니다."
-    )
-
-    if st.button("종목·계정 저장", type="primary"):
-        _sym_ok = True
-        if market_list and symbol.strip():
-            try:
-                _avail = {m["symbol"] for m in market_list}
-                if to_ccxt_symbol(symbol) not in _avail:
-                    _sym_ok = False
-            except Exception:
-                _sym_ok = False
-        if not _sym_ok:
-            st.error(
-                f"**{symbol}** 는 {env_label(environment)} 환경에서 거래할 수 없는 종목입니다. "
-                "위 검색에서 지원되는 종목을 선택하세요."
-                + (" (Bitget 데모는 일부 종목만 지원)" if demo else "")
-            )
-        else:
-            trading_cfg = {
-                **t,
-                "symbol": symbol.strip(),
-                "instrument_type": inst_type,
-                "leverage": leverage,
-                "margin_mode": margin_mode,
-                "investment_usdt": investment,
-            }
-            trading_cfg.pop("initial_direction", None)
-            trading_cfg.pop("paper_mode", None)
-            cfg["trading"] = trading_cfg
-            save_config(cfg)
-            st.success(f"✅ 저장 완료 — {symbol} ({inst_type}) → {to_ccxt_symbol(symbol)}")
-
-# ── 탭3: 타임프레임 ───────────────────────────────────────────────────────────
-with tab3:
     st.subheader("타임프레임 설정")
     tf_opts = ["1m","3m","5m","10m","15m","30m","1H","4H","6H","12H","1D","custom"]
     tf_cfg = cfg.get("timeframe", {})
@@ -375,8 +222,8 @@ with tab3:
         save_config(cfg)
         st.success("✅ 저장 완료")
 
-# ── 탭4: 그리드·마틴게일 ──────────────────────────────────────────────────────
-with tab4:
+# ── 탭3: 그리드·마틴게일 ──────────────────────────────────────────────────────
+with tab3:
     st.subheader("그리드 / 마틴게일 파라미터")
 
     # CFD/선물 프리셋 버튼
@@ -490,8 +337,8 @@ with tab4:
         save_config(cfg)
         st.success("✅ 저장 완료")
 
-# ── 탭5: 리스크 ───────────────────────────────────────────────────────────────
-with tab5:
+# ── 탭4: 리스크 ───────────────────────────────────────────────────────────────
+with tab4:
     st.subheader("리스크 제한")
     r = cfg.get("risk", {})
 
@@ -515,8 +362,8 @@ with tab5:
         save_config(cfg)
         st.success("✅ 저장 완료")
 
-# ── 탭6: 텔레그램 ─────────────────────────────────────────────────────────────
-with tab6:
+# ── 탭5: 텔레그램 ─────────────────────────────────────────────────────────────
+with tab5:
     st.subheader("텔레그램 알림 설정")
     st.caption(
         f"**{inst.badge(PROFILE)} 인스턴스 전용** 텔레그램 설정입니다 (실운영·데모 각각 따로 저장). "
