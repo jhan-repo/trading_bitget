@@ -31,7 +31,11 @@ def render_sidebar_status() -> None:
         if s.is_running and not s.is_paused and holding:
             st.success("🟢 실행 중 · Bitget 포지션 진행 중")
         elif s.is_running and not s.is_paused and s.awaiting_entry:
-            st.success("🟢 실행 중 · 첫 진입 대기")
+            status = str(getattr(s, "cycle_status_ko", "") or "")
+            if "포인트" in status:
+                st.success(f"🟢 실행 중 · {status}")
+            else:
+                st.success("🟢 실행 중 · 첫 진입 대기")
         elif s.is_running and not s.is_paused:
             st.success("🟢 실행 중")
         elif s.is_paused and holding:

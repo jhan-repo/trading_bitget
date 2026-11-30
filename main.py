@@ -160,6 +160,8 @@ def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
         "instrument_type": trading.get("instrument_type", "futures"),
         "direction_tf": timeframe.get("direction_tf", "15m"),
         "entry_tf": timeframe.get("entry_tf", "1m"),
+        "reentry_tf": timeframe.get("reentry_tf", "5m"),
+        "reentry_points": timeframe.get("reentry_points", 250),
         "_rest": rest,
     }
 
@@ -206,8 +208,22 @@ async def engine_main() -> None:
     display = to_display_symbol(symbol)
     db_path: str = cfg_.get("database", {}).get("path", "data/trading.db")
     strategy_name: str = cfg_.get("strategy", {}).get("name", "strategy_01")
+    from strategies.strategy_01_grid_martingale.reentry_move import (
+        DEFAULT_REENTRY_POINTS,
+        DEFAULT_REENTRY_TF,
+        normalize_points,
+        normalize_timeframe,
+    )
+
     direction_tf = cfg_.get("timeframe", {}).get("direction_tf", "15m")
     entry_tf = cfg_.get("timeframe", {}).get("entry_tf", "1m")
+    reentry_tf = (
+        normalize_timeframe(cfg_.get("timeframe", {}).get("reentry_tf"))
+        or DEFAULT_REENTRY_TF
+    )
+    reentry_points = normalize_points(
+        cfg_.get("timeframe", {}).get("reentry_points", DEFAULT_REENTRY_POINTS)
+    )
 
     from utils.exchange_env import env_label, env_badge
     from utils.crypto import list_profiles, verify_password
@@ -390,11 +406,25 @@ async def engine_main() -> None:
         for order in orders:
             await strategy.on_order_filled(order)
 
+    def _subscribe_kline(interval: str) -> None:
+        tf = normalize_timeframe(interval) or str(interval or "").strip()
+        if not tf:
+            return
+        if tf not in ws._kline_cbs:
+            ws.on_kline(tf, _on_kline)
+        ws.ensure_kline(tf)
+
     ws.on_ticker(_on_ticker)
-    ws.on_kline(direction_tf, _on_kline)
-    if entry_tf != direction_tf:
-        ws.on_kline(entry_tf, _on_kline)
+    for _tf in (direction_tf, entry_tf, reentry_tf):
+        _subscribe_kline(_tf)
     ws.on_order(_on_order)
+    bind = getattr(strategy, "bind_kline_feed", None)
+    if bind:
+        bind(_subscribe_kline)
+    logger.info(
+        "재진입 기준: %s 시가 대비 %s포인트 이상",
+        reentry_tf, f"{reentry_points:g}",
+    )
 
     # 텔레그램 — 프로필(실운영/데모)마다 별도 설정.
     # 봇 토큰이 같으면 같은 채팅으로 발송하고, 명령어 수신은 실운영이 담당(데모는 발송 전용).

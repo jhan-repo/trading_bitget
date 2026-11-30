@@ -52,6 +52,8 @@ telegram:
 timeframe:
   direction_tf: 15m
   entry_tf: 1m
+  reentry_tf: 5m
+  reentry_points: 250
 trading:
   instrument_type: futures
   investment_usdt: 100.0

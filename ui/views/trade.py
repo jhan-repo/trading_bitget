@@ -13,6 +13,13 @@ from strategies.strategy_01_grid_martingale.entry_amount import (
     entry_notional,
     normalize_entry_unit,
 )
+from strategies.strategy_01_grid_martingale.reentry_move import (
+    DEFAULT_REENTRY_POINTS,
+    DEFAULT_REENTRY_TF,
+    REENTRY_TF_OPTIONS,
+    normalize_points,
+    normalize_timeframe,
+)
 from utils import instance as inst
 from utils.symbol import to_ccxt_symbol
 
@@ -56,6 +63,9 @@ def _defaults() -> dict:
         "confirm_bars": int((cfg.get("trend") or {}).get("confirm_bars") or 3),
         "partial_close_ratio": float((cfg.get("trend") or {}).get("partial_close_ratio") or 0.5),
         "max_loss_pct": float((cfg.get("risk") or {}).get("max_loss_pct") or 0.30),
+        "reentry_tf": normalize_timeframe((cfg.get("timeframe") or {}).get("reentry_tf"))
+        or DEFAULT_REENTRY_TF,
+        "reentry_points": normalize_points((cfg.get("timeframe") or {}).get("reentry_points")),
     }
 
 
@@ -111,6 +121,13 @@ def _save_trading(symbol: str, instrument: str, leverage: int,
         cfg["grid"] = grid
         cfg["trend"] = trend
         cfg["risk"] = risk
+        if "reentry_tf" in strategy or "reentry_points" in strategy:
+            tf_cfg = dict(cfg.get("timeframe") or {})
+            if strategy.get("reentry_tf"):
+                tf_cfg["reentry_tf"] = strategy["reentry_tf"]
+            if strategy.get("reentry_points"):
+                tf_cfg["reentry_points"] = strategy["reentry_points"]
+            cfg["timeframe"] = tf_cfg
     inst.save_settings(PROFILE, cfg)
     return ""
 
@@ -141,6 +158,8 @@ def _strategy_from_state() -> dict:
         "max_loss_pct": float(st.session_state.get("trade_max_loss_pct") or 30.0) / 100.0,
         "first_entry_usdt": float(st.session_state.get("first_entry_usdt_input") or 0.0),
         "first_entry_unit": normalize_entry_unit(st.session_state.get("first_entry_unit")),
+        "reentry_tf": normalize_timeframe(st.session_state.get("reentry_tf")) or DEFAULT_REENTRY_TF,
+        "reentry_points": normalize_points(st.session_state.get("reentry_points_input")),
     }
 
 
@@ -170,6 +189,29 @@ def _sync_first_entry_amount(amount: float, unit: str) -> None:
     update_state(cmd_apply_strategy=json.dumps({
         "first_entry_usdt": amount,
         "first_entry_unit": unit,
+    }))
+
+
+def _sync_reentry_rule(timeframe: str, points: float) -> None:
+    """기준 타임프레임과 포인트 거리를 프로필 설정과, 돌고 있으면 엔진에도 남긴다."""
+    import json
+
+    tf = normalize_timeframe(timeframe) or DEFAULT_REENTRY_TF
+    pts = normalize_points(points)
+    inst.persist_reentry_rule(tf, pts, PROFILE)
+    s = get_state()
+    if not bool(getattr(s, "is_running", False)):
+        return
+    engine_tf = normalize_timeframe(getattr(s, "reentry_tf", "")) or DEFAULT_REENTRY_TF
+    try:
+        engine_pts = float(getattr(s, "reentry_points", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        engine_pts = 0.0
+    if engine_tf == tf and abs(engine_pts - pts) < 1e-9:
+        return
+    update_state(cmd_apply_strategy=json.dumps({
+        "reentry_tf": tf,
+        "reentry_points": pts,
     }))
 
 
@@ -322,6 +364,38 @@ _amount = st.number_input(
          "프로필 설정에 저장되어 엔진을 다시 시작해도 유지됩니다.",
 )
 _sync_first_entry_amount(float(_amount), str(_unit))
+
+if "reentry_tf" not in st.session_state or st.session_state.get("reentry_tf") not in REENTRY_TF_OPTIONS:
+    st.session_state["reentry_tf"] = (
+        _D["reentry_tf"] if _D["reentry_tf"] in REENTRY_TF_OPTIONS else DEFAULT_REENTRY_TF
+    )
+if "reentry_points_input" not in st.session_state:
+    st.session_state["reentry_points_input"] = float(_D["reentry_points"] or DEFAULT_REENTRY_POINTS)
+_tf_col, _pts_col = st.columns(2)
+with _tf_col:
+    _reentry_tf = st.selectbox(
+        "재진입 기준 타임프레임",
+        list(REENTRY_TF_OPTIONS),
+        key="reentry_tf",
+        help="청산 후 자동 재진입은 이 타임프레임에서 지금 진행 중인 봉의 시가를 기준으로 합니다. "
+             "봉이 닫히기를 기다리지 않고, 몸통(시가-종가)은 보지 않습니다. "
+             "사이클 안의 추세 전환은 설정 페이지의 방향판단 TF를 그대로 씁니다.",
+    )
+with _pts_col:
+    _reentry_points = st.number_input(
+        "재진입 움직임 (포인트)",
+        min_value=1.0,
+        step=1.0,
+        key="reentry_points_input",
+        help="1포인트는 가격 1 USDT입니다. 기준 봉 시가보다 이 값 이상 높으면 롱, "
+             "낮으면 숏으로 들어갑니다. 그 안에서는 기다립니다. 기본 250포인트.",
+    )
+_sync_reentry_rule(str(_reentry_tf), float(_reentry_points))
+st.caption(
+    f"청산 후 자동 재진입: {_reentry_tf} 진행 중 봉의 시가에서 "
+    f"{float(_reentry_points):g}포인트(USDT) 이상 오르면 롱, 내리면 숏. "
+    "범위 안이면 진입하지 않습니다. 방금 닫힌 포지션과 같은 방향도 이 규칙이 그렇게 말하면 허용합니다."
+)
 
 st.subheader("추가 진입 간격 (그리드 간격)")
 st.caption(

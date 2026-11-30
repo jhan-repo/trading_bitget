@@ -22,6 +22,14 @@ from strategies.strategy_01_grid_martingale.entry_amount import (
     entry_notional,
     normalize_entry_unit,
 )
+from strategies.strategy_01_grid_martingale.reentry_move import (
+    DEFAULT_REENTRY_TF,
+    current_window_open,
+    normalize_points,
+    normalize_timeframe,
+    reentry_side,
+    wait_text,
+)
 from strategies.strategy_01_grid_martingale.even_break import (
     even_break_price,
     extreme_cleared_even_break,
@@ -80,6 +88,22 @@ _GRID_MAKER_TIMEOUT_SEC = 2.0
 _STOP_RETRY_SEC = 1.0
 
 
+def _no_position_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "22002" in text or "no position" in text
+
+
+def _failed_close_is_our_stop(status: str, had_stop: bool, no_position: bool) -> bool:
+    """스탑이 먼저 체결돼 시장가 청산이 빈 포지션을 닫으려 한 경우."""
+    kind = (status or "").strip().lower()
+    if kind == "filled":
+        return True
+    if kind in ("cancelled", "canceled", "pending"):
+        return False
+    # 주문 번호가 사라졌거나(25575) 조회가 unknown 인데 포지션도 없으면 스탑 체결로 본다.
+    return bool(had_stop and no_position)
+
+
 class GridMartingaleStrategy(BaseStrategy):
     name = "strategy_01"
 
@@ -100,6 +124,9 @@ class GridMartingaleStrategy(BaseStrategy):
         self._awaiting_entry: bool = True
         self.direction_tf: str = config.get("direction_tf", "15m")
         self.entry_tf: str = config.get("entry_tf", "1m")
+        # 청산 후 재진입만 쓰는 기준 창. 사이클 중 추세 전환(direction_tf)과는 별개다.
+        self.reentry_tf: str = normalize_timeframe(config.get("reentry_tf")) or DEFAULT_REENTRY_TF
+        self.reentry_points: float = normalize_points(config.get("reentry_points"))
 
         # 그리드 파라미터
         self.initial_lot: float = g.get("initial_lot") or defaults["initial_lot"]
@@ -209,9 +236,14 @@ class GridMartingaleStrategy(BaseStrategy):
         self._basket_open: bool = False
         self._cycling: bool = False          # 바스켓 청산/재시작 진행 중 (재진입 방지)
         self._closing_side: bool = False     # 우리 청산 주문이 거래소에 먼저 반영되는 동안
+        self._block_adds: bool = False       # 청산이 끝나는 동안 늦게 도착한 추가 진입을 막는다
         self._commit_depth: int = 0          # 체결 반영 중에는 틱이 청산·재진입을 끼워 넣지 않는다
         self._entry_inflight: bool = False   # 첫 진입 주문 진행 중 (수량 반영 전 재시작 방지)
         self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
+        self._pending_reentry: bool = False      # 청산 뒤 기준 시가 대비 포인트 이동을 기다리는 중
+        self._defer_flat_restart: bool = False   # 실패한 청산의 동기화가 재시작을 가로채지 않게
+        self._reentry_candles: List[Dict[str, Any]] = []
+        self._ensure_kline: Any = None
         self._last_fill_ts: float = 0.0
         self._bg_tasks: set = set()
 
@@ -326,7 +358,10 @@ class GridMartingaleStrategy(BaseStrategy):
             min_order_qty=self._min_order_qty(),
             qty_step=self._qty_step(),
             auto_reentry=True,
+            reentry_tf=self.reentry_tf,
+            reentry_points=self.reentry_points,
         )
+        self._request_kline(self.reentry_tf)
         first = (f"first={self.first_entry_usdt:g} {self.first_entry_unit}"
                  if self.first_entry_usdt > 0
                  else "첫 진입 금액 없음 — 진입하지 않음")
@@ -428,7 +463,8 @@ class GridMartingaleStrategy(BaseStrategy):
 
         # 운영 중 Bitget 에서 외부 청산되면 사이클을 끝내고 대기로 전환
         if (became_flat and not self._awaiting_entry and not self._cycling
-                and not self._closing_side and reason != "start"):
+                and not self._closing_side and not self._defer_flat_restart
+                and reason != "start"):
             ours = stop_filled["long"] or stop_filled["short"]
             if ours:
                 net = self._basket.net_pnl if self._basket else 0.0
@@ -451,11 +487,31 @@ class GridMartingaleStrategy(BaseStrategy):
 
     def _cycle_status_text(self) -> str:
         """대시보드에 올릴 한 줄. Bitget 수량이 있으면 진행 중, 없으면 첫 진입 대기."""
+        if self._pending_reentry:
+            return self._reentry_wait_text()
         if self._tracker and not self._tracker.is_flat and not self._awaiting_entry:
             return "Bitget 기준으로 포지션 진행 중"
         if self._awaiting_entry:
             return "첫 진입 대기"
         return ""
+
+    def _reentry_wait_text(self) -> str:
+        return wait_text(self.reentry_tf, self.reentry_points)
+
+    def bind_kline_feed(self, ensure: Any) -> None:
+        """매매 페이지에서 기준 타임프레임을 바꾸면 그 캔들을 구독한다."""
+        self._ensure_kline = ensure
+
+    def _request_kline(self, interval: str) -> None:
+        fn = self._ensure_kline
+        if not fn or not interval:
+            return
+        try:
+            fn(interval)
+        except Exception as exc:
+            async_logger.warning(
+                f"[{self.symbol}] {interval} 캔들 구독 실패: {exc}", "Strategy01",
+            )
 
     async def _adopt_tracker_positions(
         self, positions: list, *, reason: str = "",
@@ -648,6 +704,7 @@ class GridMartingaleStrategy(BaseStrategy):
         return True
 
     async def _begin_entry(self, direction: str) -> None:
+        self._pending_reentry = False
         self._entry_inflight = True
         self.initial_direction = direction
         self._awaiting_entry = False
@@ -665,6 +722,8 @@ class GridMartingaleStrategy(BaseStrategy):
                     awaiting_entry=True, initial_direction="",
                     cycle_status_ko=self._cycle_status_text(),
                 )
+            else:
+                shared.update_state(cycle_status_ko=self._cycle_status_text())
         finally:
             self._entry_inflight = False
 
@@ -709,6 +768,57 @@ class GridMartingaleStrategy(BaseStrategy):
         if side == "short" and not self.use_short and self.use_long:
             return "long"
         return side
+
+    def _reference_candles(self) -> List[Dict[str, Any]]:
+        if self._reentry_candles:
+            return self._reentry_candles
+        return get_candles(self.reentry_tf, limit=30)
+
+    def _arm_reentry_wait(self) -> None:
+        """자동 재진입이 허용된 청산 직후. 바로 시장가에 들어가지 않고 움직임을 기다린다."""
+        self._entry_inflight = False
+        self._pending_reentry = True
+        self._awaiting_entry = True
+        self.initial_direction = ""
+        text = self._reentry_wait_text()
+        shared.update_state(
+            awaiting_entry=True,
+            initial_direction="",
+            cycle_status_ko=text,
+            next_action="wait",
+            next_action_ko=text,
+            hedge_phase="flat",
+            reentry_tf=self.reentry_tf,
+            reentry_points=self.reentry_points,
+        )
+        async_logger.info(f"[{self.symbol}] {text}", "Strategy01")
+
+    async def _maybe_reenter_from_price(self, price: float) -> None:
+        """기준 봉 시가 대비 현재가가 설정 포인트 이상이면 그 방향으로 첫 진입한다."""
+        if (not self._pending_reentry or self._entry_inflight or self._cycling
+                or self._suppress_auto_cycle):
+            return
+        if not self._tracker or not self._tracker.is_flat:
+            return
+        st = shared.get_state()
+        if st.is_paused or not getattr(st, "auto_reentry", True):
+            return
+        now_ms = int(time.time() * 1000)
+        opened = current_window_open(self._reference_candles(), self.reentry_tf, now_ms)
+        if opened is None or price <= 0:
+            return
+        side = reentry_side(price, opened, self.reentry_points)
+        if side not in ("long", "short"):
+            return
+        if (side == "long" and not self.use_long) or (side == "short" and not self.use_short):
+            return
+        delta = float(price) - float(opened)
+        async_logger.info(
+            f"[{self.symbol}] {self.reentry_tf} 시가 {opened:.4f} 대비 {delta:+.4f}포인트 "
+            f"(기준 {self.reentry_points:g}) → {side} 재진입",
+            "Strategy01",
+        )
+        await self._begin_entry(side)
 
     def _min_order_qty(self) -> float:
         fn = getattr(self._rest, "min_amount", None)
@@ -1146,7 +1256,11 @@ class GridMartingaleStrategy(BaseStrategy):
 
         if self._awaiting_entry and self._tracker and not self._tracker.is_flat:
             # 시작 동기화를 놓쳐도, Bitget 에 수량이 있으면 첫 진입 대기로 두지 않는다.
+            self._pending_reentry = False
             await self._adopt_tracker_positions([], reason="ticker")
+        if self._pending_reentry and self._tracker and self._tracker.is_flat:
+            await self._maybe_reenter_from_price(price)
+            return
         if self._awaiting_entry:
             return
 
@@ -1166,7 +1280,14 @@ class GridMartingaleStrategy(BaseStrategy):
         await self._on_price(price, basket_pnl)
 
     async def on_kline(self, interval: str, candles: List[Dict]) -> None:
-        if not self.is_active or not candles or self._awaiting_entry:
+        if not self.is_active or not candles:
+            return
+        was_waiting = self._awaiting_entry
+        if interval == self.reentry_tf:
+            self._reentry_candles = list(candles)[-30:]
+            if self._pending_reentry:
+                await self._maybe_reenter_from_price(self._last_ticker_price)
+        if was_waiting or self._awaiting_entry:
             return
 
         last = candles[-1]
@@ -1491,33 +1612,36 @@ class GridMartingaleStrategy(BaseStrategy):
         for side in ("long", "short"):
             await self._cancel_exchange_stop(side)
 
-    async def _exchange_stop_was_filled(self, side: str) -> bool:
+    async def _exchange_stop_status(self, side: str) -> str:
+        """filled | cancelled | pending | unknown | '' (주문 번호 없음·조회 실패)."""
         info = self._ex_stop.get(side) or {}
         oid = str(info.get("order_id") or "")
         if not oid:
-            return False
+            return ""
         rest = getattr(self, "_rest", None)
         fn = getattr(rest, "position_stop_status", None) if rest is not None else None
         if fn is None:
-            return False
+            return ""
         try:
-            status = str(await fn(oid, self.symbol) or "")
+            return str(await fn(oid, self.symbol) or "")
         except TypeError:
             try:
-                status = str(await fn(oid) or "")
+                return str(await fn(oid) or "")
             except Exception as exc:
                 async_logger.warning(
                     f"[{self.symbol}] {side} 거래소 스탑 상태 조회 실패: {exc}",
                     "Strategy01",
                 )
-                return False
+                return ""
         except Exception as exc:
             async_logger.warning(
                 f"[{self.symbol}] {side} 거래소 스탑 상태 조회 실패: {exc}",
                 "Strategy01",
             )
-            return False
-        return status == "filled"
+            return ""
+
+    async def _exchange_stop_was_filled(self, side: str) -> bool:
+        return await self._exchange_stop_status(side) == "filled"
 
     async def _force_close_side(self, side: str) -> None:
         """대시보드 강제청산 — 해당 방향 미체결 취소 후 전량 시장가 청산.
@@ -1558,10 +1682,27 @@ class GridMartingaleStrategy(BaseStrategy):
         finally:
             self._suppress_auto_cycle = False
 
+    def _adds_hold(self) -> bool:
+        """청산·재진입 대기·무포지션이면 그리드 추가를 내지 않는다."""
+        if (self._block_adds or self._cycling or self._closing_side
+                or self._awaiting_entry or self._pending_reentry):
+            return True
+        return not self._tracker or self._tracker.is_flat
+
     async def _close_side(self, side: str, qty: float, price: float) -> None:
         """한 방향을 시장가로 청산한다 (거래소 체결값으로 정산)."""
         if not self._tracker or not self._order_mgr:
             return
+        # 청산 도중 이미 떠 있던 추가 진입 태스크가 주문을 넣지 못하게 먼저 막는다.
+        self._closing_side = True
+        self._block_adds = True
+        try:
+            await self._close_side_body(side, qty, price)
+        finally:
+            self._block_adds = False
+            self._closing_side = False
+
+    async def _close_side_body(self, side: str, qty: float, price: float) -> None:
         before = self._tracker.long_qty if side == "long" else self._tracker.short_qty
         # 청산 중에 걸려 있던 추가 지정가가 체결되면 수량이 다시 늘어난다.
         await self._cancel_resting(side)
@@ -1577,6 +1718,9 @@ class GridMartingaleStrategy(BaseStrategy):
         if close_qty <= 0:
             return
         # 우리 시장가 청산과 거래소 스탑이 다음 진입에 남지 않게 먼저 걷는다.
+        # 취소가 실패(이미 체결된 스탑)해도 상태를 먼저 봐 둔다.
+        had_stop = bool(str((self._ex_stop.get(side) or {}).get("order_id") or ""))
+        stop_status = await self._exchange_stop_status(side) if had_stop else ""
         await self._cancel_exchange_stop(side)
         # 체결 응답 전에 거래소 포지션이 먼저 0 이 된다. 그 사이 동기화가
         # 우리 청산을 외부 청산으로 보면 자동 재진입이 끊긴다.
@@ -1589,12 +1733,60 @@ class GridMartingaleStrategy(BaseStrategy):
                     order = await self._order_mgr.close_short(close_qty, None, use_maker=False)
             except Exception as exc:
                 shared.set_error(f"{side} 청산 주문 실패: {exc}")
-                # 같은 틱에서 계속 재시도하지 않도록 스탑 상태를 유지한 채 다음 봉에 재확인
-                await self._sync_positions(force=True)
+                if stop_status != "filled":
+                    again = await self._exchange_stop_status(side)
+                    if again:
+                        stop_status = again
+                # 청산 주문이 거절된 채 _closing_side 가 켜져 있으면, 이미 비운
+                # 포지션의 스탑 체결 재시작이 영영 건너뛰어져 수량 0·대기 아님으로 멈춘다.
+                self._closing_side = False
+                self._defer_flat_restart = True
+                try:
+                    await self._sync_positions(force=True)
+                finally:
+                    self._defer_flat_restart = False
+                await self._recover_failed_close(
+                    side, exc, status=stop_status, had_stop=had_stop,
+                )
                 return
             await self._commit(order)
         finally:
             self._closing_side = False
+
+    async def _recover_failed_close(
+        self,
+        side: str,
+        exc: BaseException,
+        *,
+        status: str,
+        had_stop: bool,
+    ) -> None:
+        """시장가 청산이 거절된 뒤 포지션이 이미 비었으면 대기 상태로 넘긴다.
+
+        거래소 스탑이 먼저 체결된 경우(22002, 스탑 주문 없음)는 포인트 재진입 대기로 간다.
+        우리 스탑이 아닌 청산은 매매 페이지 버튼으로 남긴다.
+        """
+        if self._suppress_auto_cycle or self._cycling:
+            return
+        if not self._tracker or not self._tracker.is_flat:
+            return
+        no_position = _no_position_error(exc)
+        if _failed_close_is_our_stop(status, had_stop, no_position):
+            net = self._basket.net_pnl if self._basket else 0.0
+            result = "tp" if net >= 0 else "sl"
+            async_logger.info(
+                f"[{self.symbol}] 거래소 스탑 체결로 포지션이 비었습니다 — "
+                f"바스켓 마감({result}) 후 재진입 규칙을 따릅니다",
+                "Strategy01",
+            )
+            await self._execute_basket_close(result, restart=True)
+            return
+        async_logger.warning(
+            f"[{self.symbol}] 청산 주문은 실패했지만 포지션이 비어 있습니다 ({exc}) "
+            "— 외부 청산으로 보고 자동 재진입하지 않습니다",
+            "Strategy01",
+        )
+        await self._execute_basket_close("manual", restart=False)
 
     # ── 그리드 로직 ───────────────────────────────────────────────────────────
 
@@ -2127,7 +2319,7 @@ class GridMartingaleStrategy(BaseStrategy):
     async def _apply_add_plan(self, side: str, plan: RestPlan, price: float) -> None:
         """선주문 유지·교체, 또는 레벨을 통과했으면 시장가. 같은 방향 미체결은 하나."""
         try:
-            if not self.is_active or self._cycling or self._awaiting_entry or not self._order_mgr:
+            if not self.is_active or not self._order_mgr or self._adds_hold():
                 return
             if plan.action in ("place", "replace", "market") and float(plan.qty or 0.0) <= 0:
                 async_logger.error(
@@ -2141,6 +2333,8 @@ class GridMartingaleStrategy(BaseStrategy):
             if plan.action == "cancel" or filled:
                 return
             if plan.action == "market":
+                if self._adds_hold():
+                    return
                 async_logger.warning(
                     f"[{self.symbol}] {side} {plan.kind} 가격 {plan.level:.4f} 을 "
                     f"현재 {price:.4f} 가 통과 — 지정가를 취소하고 시장가로 체결합니다. "
@@ -2153,7 +2347,11 @@ class GridMartingaleStrategy(BaseStrategy):
                 await self._commit(order)
                 return
             if plan.action in ("place", "replace"):
+                if self._adds_hold():
+                    return
                 await self._cancel_extra_resting(side)
+                if self._adds_hold():
+                    return
                 if self._pending.get(side):
                     return
                 self._pending_kind[side] = plan.kind
@@ -2365,6 +2563,27 @@ class GridMartingaleStrategy(BaseStrategy):
             self._trend_detector.exposure_drop_count = int(knobs["exposure_drop_count"])
         if "swing_lookback" in knobs and self._trend_detector:
             self._trend_detector.swing_lookback = int(knobs["swing_lookback"])
+        reentry_changed = False
+        if "reentry_tf" in knobs and knobs["reentry_tf"] != self.reentry_tf:
+            self.reentry_tf = knobs["reentry_tf"]
+            self._reentry_candles = []
+            self._request_kline(self.reentry_tf)
+            reentry_changed = True
+        if "reentry_points" in knobs:
+            new_pts = float(knobs["reentry_points"])
+            if abs(new_pts - float(self.reentry_points)) > 1e-9:
+                self.reentry_points = new_pts
+                reentry_changed = True
+        if reentry_changed:
+            fields: Dict[str, Any] = {
+                "reentry_tf": self.reentry_tf,
+                "reentry_points": self.reentry_points,
+            }
+            if self._pending_reentry:
+                text = self._reentry_wait_text()
+                fields["cycle_status_ko"] = text
+                fields["next_action_ko"] = text
+            shared.update_state(**fields)
         if "trail_keep_small" in knobs:
             self.trail_keep_small = knobs["trail_keep_small"]
         if "trail_keep_large" in knobs:
@@ -2571,23 +2790,5 @@ class GridMartingaleStrategy(BaseStrategy):
         self._bar_close = 0.0
         self._pending = {"long": "", "short": ""}
         await self._ensure_basket()
-
-        self._entry_inflight = True
-        self._awaiting_entry = False
-        self.initial_direction = self._auto_entry_direction()
-        shared.update_state(
-            awaiting_entry=False,
-            initial_direction=self.initial_direction,
-            cmd_start_long=False,
-            cmd_start_short=False,
-        )
-        try:
-            if not await self._initial_entry():
-                # 자동 재진입 실패 → 대시보드에서 방향을 다시 고를 수 있게 대기 상태로
-                self._awaiting_entry = True
-                shared.update_state(
-                    awaiting_entry=True, initial_direction="",
-                    cycle_status_ko=self._cycle_status_text(),
-                )
-        finally:
-            self._entry_inflight = False
+        # 직전 추세로 바로 시장가 진입하지 않는다. 기준 봉 시가에서 포인트가 움직이면 들어간다.
+        self._arm_reentry_wait()
