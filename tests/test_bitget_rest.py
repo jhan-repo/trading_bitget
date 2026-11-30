@@ -20,6 +20,12 @@ class _Ex:
         self.options: Dict[str, Any] = {}
         self.account_info: Any = None
         self.cancel_exc: Exception | None = None
+        self.time_syncs = 0
+
+    async def load_time_difference(self) -> int:
+        self.time_syncs += 1
+        self.options["timeDifference"] = 0
+        return 0
 
     async def create_order(self, **kw: Any) -> Dict[str, Any]:
         self.created = kw
@@ -47,6 +53,7 @@ def _rest() -> tuple[BitgetRest, _Ex]:
 def test_exchange_is_pinned_to_uta_api() -> None:
     r = BitgetRest("k", "s", "p", demo=True)
     assert r._exchange.options["uta"] is True
+    assert r._exchange.options["adjustForTimeDifference"] is True
 
 
 def test_close_uses_hedged_reduce_only_without_margin_mode() -> None:
@@ -161,6 +168,44 @@ def test_env_mismatch_is_reported_as_env_error_not_as_non_uta() -> None:
     with pytest.raises(ValueError) as ei:
         asyncio.run(r.verify_credentials())
     assert "30017" in str(ei.value) and "클래식" not in str(ei.value)
+
+
+def test_timestamp_expired_is_not_reported_as_non_uta() -> None:
+    r = _acct_rest(ccxt.InvalidNonce(
+        'bitget {"code":"40008","msg":"Request timestamp expired","requestTime":1,"data":null}'
+    ))
+    with pytest.raises(ValueError) as ei:
+        asyncio.run(r.verify_credentials())
+    msg = str(ei.value)
+    assert "40008" in msg and "시계" in msg and "클래식" not in msg
+
+
+class _SkewEx(_AcctEx):
+    def __init__(self) -> None:
+        super().__init__(ccxt.InvalidNonce(
+            'bitget {"code":"40008","msg":"Request timestamp expired"}'
+        ))
+        self.calls = 0
+
+    async def load_time_difference(self) -> int:
+        self.time_syncs += 1
+        self.options["timeDifference"] = 43_000
+        return 43_000
+
+    async def privateUtaGetV3AccountSettings(self) -> Dict[str, Any]:
+        self.calls += 1
+        if self.calls == 1:
+            raise self.settings_exc  # type: ignore[misc]
+        return {"data": {"accountMode": "hybrid"}}
+
+
+def test_timestamp_error_retries_after_clock_sync() -> None:
+    r = BitgetRest("k", "s", "p", demo=True)
+    ex = _SkewEx()
+    r._exchange = ex  # type: ignore[assignment]
+    asyncio.run(r.verify_credentials())
+    assert ex.calls == 2 and ex.time_syncs == 2
+    assert r.time_difference_ms == 43_000
 
 
 # ── API 키 권한 판정 ──────────────────────────────────────────────────────────

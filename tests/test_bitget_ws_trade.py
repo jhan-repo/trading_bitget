@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Awaitable, Callable, Dict, List
 
 import pytest
@@ -101,6 +102,12 @@ async def _stop(client: BitgetWsTrade, task: "asyncio.Task[None]") -> None:
     await client.stop()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+def test_login_timestamp_subtracts_server_offset() -> None:
+    client = BitgetWsTrade("KEY", "SECRET", "PASS", time_diff_ms=43_000)
+    ts = int(client._login_timestamp())
+    assert abs(ts - (time.time() - 43)) < 2
 
 
 def test_login_signature_and_order_ack() -> None:

@@ -87,6 +87,7 @@ class BitgetWsTrade:
         login_timeout: float = 5.0,
         reconnect_min: float = 0.5,
         reconnect_max: float = 5.0,
+        time_diff_ms: int = 0,
     ):
         self._api_key = api_key
         self._secret = secret
@@ -100,6 +101,8 @@ class BitgetWsTrade:
         self.login_timeout = login_timeout
         self.reconnect_min = reconnect_min
         self.reconnect_max = reconnect_max
+        # 로컬 시계 − 서버 시각(ms). 로그인 timestamp(초)에서 뺀다.
+        self._time_diff_ms = int(time_diff_ms)
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -271,10 +274,15 @@ class BitgetWsTrade:
                     pass
         return logged_in
 
+    def _login_timestamp(self) -> str:
+        """로그인 시각(초). Bitget 허용 범위는 서버 시각 ±약 30초."""
+        ms = int(time.time() * 1000) - self._time_diff_ms
+        return str(ms // 1000)
+
     async def _login(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         loop = asyncio.get_running_loop()
         self._login_future = loop.create_future()
-        ts = str(int(time.time()))
+        ts = self._login_timestamp()
         await ws.send_str(json.dumps({
             "op": "login",
             "args": [{

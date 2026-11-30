@@ -31,6 +31,8 @@ class BitgetWS:
             "options": {
                 "defaultType": "swap",
                 "defaultSubType": "linear",
+                # 프라이빗 채널 로그인 시각을 서버와 맞춘다 (40008 방지)
+                "adjustForTimeDifference": True,
             },
         })
         from utils.bitget_env_check import apply_demo_mode

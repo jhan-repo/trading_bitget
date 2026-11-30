@@ -9,6 +9,7 @@ Bitget REST API 클라이언트 (ccxt 기반)
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from typing import Optional, Dict, Any, List
@@ -24,6 +25,10 @@ from utils import api_permission as perm
 # WS 주문 결과가 불확실할 때 clientOid 로 주문을 찾아보는 횟수·간격(초)
 _RECOVER_TRIES = 4
 _RECOVER_DELAY = 0.25
+# 이 값(ms) 이상 어긋나면 시작 로그에 남긴다. Bitget 허용 범위는 약 30초.
+_SKEW_WARN_MS = 5_000
+
+_log = logging.getLogger("bitget")
 
 
 class BitgetRest:
@@ -38,6 +43,8 @@ class BitgetRest:
             "defaultType": "swap",
             "defaultSubType": "linear",
             "uta": True,                 # UTA(v3) API 로 고정
+            # 서명 시각 = 로컬 시계 - timeDifference. load_markets 때도 다시 맞춘다.
+            "adjustForTimeDifference": True,
         }
         self._exchange = ccxt.bitget({
             "apiKey": api_key,
@@ -50,6 +57,7 @@ class BitgetRest:
         self._demo = demo
         self._markets_loaded = False
         self._ws_trade: Optional[BitgetWsTrade] = None
+        self._announced_skew: Optional[int] = None
         # Bitget/ccxt: isolated | crossed (설정값 isolated/cross 정규화)
         mm = (margin_mode or "isolated").lower()
         self.margin_mode: str = "isolated" if mm in ("isolated", "isolate") else "crossed"
@@ -70,19 +78,64 @@ class BitgetRest:
 
     # ── 계정 유형 / 인증 / 권한 ───────────────────────────────────────────────
 
-    async def ensure_uta(self) -> None:
-        """UTA 계정인지 확인한다. 환경 불일치(30017)는 그대로 올리고, 그 외 실패는 UTA 아님으로 본다."""
-        from utils.bitget_env_check import is_env_mismatch_error
+    @property
+    def time_difference_ms(self) -> int:
+        """로컬 시계 − Bitget 서버 시각(ms). 양수면 PC 가 빠르다."""
+        options = getattr(self._exchange, "options", None) or {}
         try:
-            await self._exchange.privateUtaGetV3AccountSettings()
+            return int(options.get("timeDifference") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    async def sync_time(self) -> int:
+        """공개 서버 시각으로 서명 타임스탬프를 맞춘다. 실패해도 예외를 올리지 않는다."""
+        load = getattr(self._exchange, "load_time_difference", None)
+        if load is None:
+            return self.time_difference_ms
+        try:
+            diff = int(await load())
         except Exception as exc:
-            if is_env_mismatch_error(exc):
-                raise
-            raise ValueError(
-                "UTA(통합 계정)가 필요합니다. 이 프로그램은 클래식 계정을 지원하지 않습니다. "
-                "Bitget 에서 UTA 로 업그레이드했는지, API 키가 해당 계정의 키인지 확인하세요. "
-                f"(조회 오류: {exc})"
-            ) from exc
+            _log.warning("Bitget 서버 시각을 조회하지 못했습니다. PC 시계를 그대로 사용합니다. (%s)", exc)
+            return self.time_difference_ms
+        if abs(diff) >= _SKEW_WARN_MS and diff != self._announced_skew:
+            self._announced_skew = diff
+            direction = "빠릅니다" if diff > 0 else "느립니다"
+            _log.warning(
+                "PC 시계가 Bitget 서버보다 %.1f초 %s. 요청 시각을 서버에 맞춰 보정합니다. "
+                "Windows 시간 동기화를 권장합니다.",
+                abs(diff) / 1000.0, direction,
+            )
+        return diff
+
+    async def ensure_uta(self) -> None:
+        """UTA 계정인지 확인한다.
+
+        환경 불일치(30017)와 시각 오류(40008)는 계정 유형이 아니므로 따로 알린다.
+        그 외 실패는 UTA 아님으로 본다.
+        """
+        from utils.bitget_env_check import is_env_mismatch_error, is_timestamp_error, timestamp_help
+        await self.sync_time()
+        last: Exception | None = None
+        for attempt in range(2):
+            try:
+                await self._exchange.privateUtaGetV3AccountSettings()
+                return
+            except Exception as exc:
+                if is_env_mismatch_error(exc):
+                    raise
+                last = exc
+                if is_timestamp_error(exc) and attempt == 0:
+                    await self.sync_time()
+                    continue
+                break
+        assert last is not None
+        if is_timestamp_error(last):
+            raise ValueError(timestamp_help(self.time_difference_ms, last)) from last
+        raise ValueError(
+            "UTA(통합 계정)가 필요합니다. 이 프로그램은 클래식 계정을 지원하지 않습니다. "
+            "Bitget 에서 UTA 로 업그레이드했는지, API 키가 해당 계정의 키인지 확인하세요. "
+            f"(조회 오류: {last})"
+        ) from last
 
     async def verify_credentials(self) -> None:
         """

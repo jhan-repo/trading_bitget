@@ -68,16 +68,20 @@ with tab1:
             f"{inst.label(profile_tab)} 인스턴스를 (재)시작할 때 적용됩니다."
         )
 
+    file_exists = api_config_exists()
     enc_pw_gate = st.text_input(
         "암호화 비밀번호 (실운영·데모 공통)",
         type="password",
         key="api_enc_gate",
-        help="실운영·데모 API가 같은 파일·같은 비밀번호로 암호화됩니다.",
+        help="실운영·데모 API가 같은 파일·같은 비밀번호로 암호화됩니다. 한 번만 입력합니다.",
     )
-    if api_config_exists():
+    if file_exists:
         st.caption("이미 저장된 파일이 있으면, 처음 등록할 때 쓴 비밀번호와 같아야 합니다.")
     else:
-        st.caption("처음 등록 시 비밀번호를 정하면, 이후 실운영·데모 키 모두 이 비밀번호로 저장됩니다.")
+        st.caption(
+            "이 비밀번호는 실운영·데모에 같이 적용됩니다. "
+            "6자 이상이며, 분실하면 복구할 수 없습니다."
+        )
 
     # 등록 여부 (모드는 인스턴스로 고정 — 선택 없음)
     if api_config_exists() and enc_pw_gate and verify_password(enc_pw_gate):
@@ -100,8 +104,8 @@ with tab1:
                 )
         except Exception:
             pass
-    elif not api_config_exists():
-        st.warning("등록된 API가 없습니다. 아래에서 실운영 또는 데모 API를 등록하세요.")
+    elif not file_exists:
+        st.caption("등록된 API가 없습니다. 아래에서 키를 입력한 뒤 저장하세요.")
 
     # 기존 값 불러오기 (프로필별)
     defaults = {"key": "", "secret": "", "passphrase": ""}
@@ -113,7 +117,6 @@ with tab1:
         except Exception:
             pass
 
-    file_exists = api_config_exists()
     pw_verified = bool(
         file_exists and enc_pw_gate and verify_password(enc_pw_gate)
     )
@@ -146,20 +149,13 @@ with tab1:
         api_key = st.text_input("API Key", key=_fld_key)
         api_secret = st.text_input("Secret Key", key=_fld_sec)
         api_pass = st.text_input("Passphrase", key=_fld_pass)
-        if pw_verified:
+        if pw_verified or not file_exists:
             st.caption(
-                "암호화 비밀번호는 위 **공통 비밀번호**를 그대로 사용합니다 "
-                "(실운영·데모 동일, 다시 입력하지 않음)."
+                "암호화 비밀번호는 위에서 입력한 **공통 비밀번호**를 그대로 사용합니다 "
+                "(실운영·데모 동일)."
             )
-        elif file_exists:
-            st.caption("위에서 기존과 **같은** 암호화 비밀번호를 입력하세요.")
         else:
-            st.caption("최초 등록: 위에서 정한 공통 비밀번호를 한 번 더 확인합니다.")
-            st.text_input(
-                "비밀번호 확인 (최초 등록)",
-                type="password",
-                key="api_enc_confirm_form",
-            )
+            st.caption("위에서 기존과 **같은** 암호화 비밀번호를 입력하세요.")
         submitted = st.form_submit_button(
             f"💾 {'실운영' if profile_tab == 'live' else '데모'} API 저장",
             type="primary",
@@ -177,11 +173,6 @@ with tab1:
             st.error("암호화 비밀번호는 6자 이상이어야 합니다.")
         elif file_exists and not verify_password(enc_pw_gate):
             st.error("기존 파일과 암호화 비밀번호가 다릅니다. (실운영·데모 공통)")
-        elif (
-            not file_exists
-            and enc_pw_gate != st.session_state.get("api_enc_confirm_form", "")
-        ):
-            st.error("비밀번호 확인이 일치하지 않습니다.")
         else:
             try:
                 save_api_config(

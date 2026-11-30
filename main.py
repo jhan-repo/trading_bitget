@@ -346,6 +346,7 @@ async def engine_main() -> None:
             passphrase=creds["passphrase"],
             demo=demo,
             ack_timeout=float(exec_cfg.get("ws_ack_timeout_sec", 2.0)),
+            time_diff_ms=rest.time_difference_ms,
         )
         rest.attach_ws_trade(ws_trade)
         logger.info("주문 경로: WebSocket(전용 연결) 우선 · 실패 시 REST 폴백")

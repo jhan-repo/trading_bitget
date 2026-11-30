@@ -15,6 +15,35 @@ def is_env_mismatch_error(exc: BaseException | str) -> bool:
     )
 
 
+def is_timestamp_error(exc: BaseException | str) -> bool:
+    """요청 시각이 거래소 허용 범위(약 30초) 밖일 때. 계정 유형과 무관하다."""
+    msg = str(exc)
+    low = msg.lower()
+    return (
+        "40008" in msg
+        or "40004" in msg
+        or "40005" in msg
+        or "timestamp expired" in low
+        or "invalid access_timestamp" in low
+    )
+
+
+def timestamp_help(diff_ms: int, exc: BaseException | str) -> str:
+    seconds = abs(diff_ms) / 1000.0
+    if diff_ms > 0:
+        skew = f"PC 시계가 거래소보다 약 {seconds:.1f}초 빠릅니다."
+    elif diff_ms < 0:
+        skew = f"PC 시계가 거래소보다 약 {seconds:.1f}초 느립니다."
+    else:
+        skew = "PC 시계와 거래소 시각 차이를 확인하지 못했습니다."
+    return (
+        "Bitget 이 요청 시각을 거절했습니다(40008 Request timestamp expired). "
+        f"{skew} Windows 설정 → 시간 및 언어 → 날짜 및 시간에서 '지금 동기화'를 실행한 뒤 "
+        "엔진을 다시 시작하세요. "
+        f"(조회 오류: {exc})"
+    )
+
+
 def mismatch_help(demo: bool) -> str:
     mode = "데모" if demo else "실운영"
     if demo:

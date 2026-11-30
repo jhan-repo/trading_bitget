@@ -192,9 +192,10 @@ class RoundedButton(tk.Canvas):
 class ApiSetupDialog(tk.Toplevel):
     """
     API 설정 모달 다이얼로그.
-    - 최초 설정: 바로 입력 폼 표시
-    - 기존 설정 변경: 현재 비밀번호 검증 → 새 정보 입력 2단계
-    성공 시 self.saved = True
+    - 최초 설정: API 입력 폼에서 공통 비밀번호를 한 번만 받는다
+    - 기존 설정 변경: 현재 비밀번호 검증 → 같은 입력 폼
+    프로필을 바꾸면 API 값만 바뀌고, 비밀번호는 실운영·데모 공통으로 유지된다.
+    성공 시 self.saved = True, self.saved_password 에 사용한 비밀번호
     """
 
     def __init__(self, parent: tk.Tk, title: str = "Bitget API 초기 설정"):
@@ -205,14 +206,22 @@ class ApiSetupDialog(tk.Toplevel):
         self.configure(bg=BG)
         self.grab_set()
         self.focus_force()
+        self.bind("<Destroy>", self._on_self_destroy, add="+")
 
         self.saved = False
+        self.saved_password: str | None = None
         self._entries: dict[str, tk.Entry] = {}
         self._demo_var = tk.BooleanVar(value=self._load_demo())
         # 저장 대상 프로필: False=live, True=demo
         self._profile_demo_var = tk.BooleanVar(value=self._load_demo())
         self._msg_var = tk.StringVar(value="")
         self._existing_for_edit: dict | None = None
+        # 저장 전 실운영/데모 입력값. 라디오를 바꿔도 서로 덮어쓰지 않는다.
+        self._profile_drafts: dict[str, dict[str, str]] = {
+            "live": {"api_key": "", "secret": "", "passphrase": ""},
+            "demo": {"api_key": "", "secret": "", "passphrase": ""},
+        }
+        self._active_profile: str | None = None
 
         from utils.crypto import api_config_exists
         self._is_edit = api_config_exists()
@@ -283,13 +292,126 @@ class ApiSetupDialog(tk.Toplevel):
 
     def _clear_window(self):
         """현재 창 내용 모두 삭제 (단계 전환용)"""
+        keep_demo = False
+        profile_var = getattr(self, "_profile_demo_var", None)
+        if profile_var is not None:
+            try:
+                keep_demo = bool(profile_var.get())
+            except Exception:
+                keep_demo = False
+        unbind = getattr(self, "_wheel_unbind", None)
+        if unbind:
+            unbind()
+            self._wheel_unbind = None
         for w in self.winfo_children():
             w.destroy()
         self._msg_var = tk.StringVar(value="")
+        self._msg_lbl = None
         self._entries = {}
-        # 거래소 환경(demo/live) 체크는 settings 기준으로 유지
-        self._demo_var = tk.BooleanVar(value=self._load_demo())
-        self._profile_demo_var = tk.BooleanVar(value=self._load_demo())
+        self._active_profile = None
+        # 검증 단계에서 고른 실운영/데모 슬롯은 유지
+        self._demo_var = tk.BooleanVar(value=keep_demo)
+        self._profile_demo_var = tk.BooleanVar(value=keep_demo)
+
+    def _on_self_destroy(self, event) -> None:
+        if event.widget is not self:
+            return
+        unbind = getattr(self, "_wheel_unbind", None)
+        if unbind:
+            unbind()
+            self._wheel_unbind = None
+
+    def _set_msg(self, text: str) -> None:
+        self._msg_var.set(text)
+        lbl = getattr(self, "_msg_lbl", None)
+        if lbl is None:
+            return
+        if text.startswith("✅"):
+            lbl.config(fg=FG_OK)
+        elif text.startswith("ℹ️"):
+            lbl.config(fg=FG_SUB)
+        else:
+            lbl.config(fg=FG_ERR)
+
+    def _make_scroll_body(self) -> tuple[tk.Canvas, tk.Frame]:
+        """
+        가운데 영역. 내용이 화면보다 길면 이 부분만 스크롤되고
+        아래 버튼 줄은 그대로 남는다.
+        """
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, bd=0)
+        vsb = tk.Scrollbar(
+            wrap, orient="vertical", command=canvas.yview,
+            bg="#2a2a2a", troughcolor=BG, activebackground="#3a3a3a",
+            highlightthickness=0, bd=0,
+        )
+        inner = tk.Frame(canvas, bg=BG)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def _toggle() -> None:
+            bbox = canvas.bbox("all")
+            need = bool(bbox and (bbox[3] - bbox[1]) > canvas.winfo_height() + 2)
+            if need and not vsb.winfo_ismapped():
+                vsb.pack(side="right", fill="y")
+            elif not need and vsb.winfo_ismapped():
+                vsb.pack_forget()
+
+        def _on_inner(_e=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+            _toggle()
+
+        def _on_canvas(e) -> None:
+            canvas.itemconfigure(window_id, width=e.width)
+            _toggle()
+
+        def _on_yscroll(first: str, last: str) -> None:
+            vsb.set(first, last)
+            _toggle()
+
+        canvas.configure(yscrollcommand=_on_yscroll)
+        inner.bind("<Configure>", _on_inner)
+        canvas.bind("<Configure>", _on_canvas)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def _wheel(e) -> None:
+            bbox = canvas.bbox("all")
+            if not bbox or (bbox[3] - bbox[1]) <= canvas.winfo_height() + 1:
+                return
+            canvas.yview_scroll(int(-e.delta / 120), "units")
+
+        def _bind_wheel(_e=None) -> None:
+            canvas.bind_all("<MouseWheel>", _wheel)
+
+        def _unbind_wheel(_e=None) -> None:
+            try:
+                canvas.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+
+        canvas.bind("<Enter>", _bind_wheel)
+        canvas.bind("<Leave>", _unbind_wheel)
+        self._wheel_unbind = _unbind_wheel
+        return canvas, inner
+
+    def _fit_scroll_window(self, canvas: tk.Canvas, inner: tk.Frame, width: int = 520) -> None:
+        """스크롤 영역은 내용만큼, 창 전체는 화면 안에 들어오게 맞춘다."""
+        self.update_idletasks()
+        content_h = max(inner.winfo_reqheight(), 1)
+        canvas.configure(height=content_h)
+        self.update_idletasks()
+
+        margin = 36
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        max_w = min(width, max(460, screen_w - margin * 2))
+        max_h = max(420, screen_h - margin * 2)
+        req_h = self.winfo_reqheight() + 4
+        if req_h > max_h:
+            canvas.configure(height=max(120, content_h - (req_h - max_h)))
+            req_h = max_h
+        self.minsize(min(460, max_w), min(400, req_h))
+        self.geometry(f"{max_w}x{req_h}")
 
     # ── 1단계: 기존 비밀번호 검증 UI ─────────────────────────────────────────
     def _build_verify_ui(self):
@@ -394,6 +516,11 @@ class ApiSetupDialog(tk.Toplevel):
             "API 설정이 삭제됐습니다.\n새 API 정보를 입력해주세요.",
             parent=self,
         )
+        self._profile_drafts = {
+            "live": {"api_key": "", "secret": "", "passphrase": ""},
+            "demo": {"api_key": "", "secret": "", "passphrase": ""},
+        }
+        self._verified_old_pw = ""
         self._clear_window()
         self._build_input_ui(existing=None)
         self._recenter()
@@ -406,44 +533,46 @@ class ApiSetupDialog(tk.Toplevel):
         """
         existing: 비밀번호 검증 후 로드된 기존 값
           {"key", "secret", "passphrase", "password"}
-        None이면 최초 등록 모드
+        None이면 최초 등록 모드.
+
+        수정 화면과 같은 구성이다. API 키 입력은 위쪽, 저장/취소 버튼은
+        항상 창 하단에 고정한다. 최초 등록의 암호화 비밀번호도 버튼 바로
+        위에 두어 화면 밖으로 밀리지 않게 한다.
         """
-        self.geometry("500x640")
-        self.minsize(480, 560)
-
         is_edit = existing is not None
+        fresh = bool((existing or {}).get("_fresh"))
+        self._edit_existing = existing if is_edit else None
 
-        self._lbl(self, "🔑 Bitget API 설정", fg=FG_OK, font=FONT_TITLE).pack(pady=(20, 4))
+        shared_pw = (
+            (existing or {}).get("password", "")
+            or getattr(self, "_verified_old_pw", "")
+            or ""
+        )
+        reuse_pw = bool(shared_pw)
 
-        if is_edit:
-            self._lbl(
-                self,
-                "실운영·데모 API를 각각 저장할 수 있습니다. 아래 프로필을 확인하세요.",
-                fg=FG_OK, font=("Malgun Gothic", 9),
-            ).pack(pady=(0, 8))
-            profs = (existing or {}).get("_profiles") or {}
-            self._lbl(
-                self,
-                f"등록 상태 — 실운영: {'✅' if profs.get('live') else '❌'}  "
-                f"데모: {'✅' if profs.get('demo') else '❌'}",
-                fg=FG_SUB, font=("Malgun Gothic", 9),
-            ).pack(pady=(0, 6))
-        else:
-            self._lbl(
-                self,
-                "실운영·데모 API를 각각 등록할 수 있습니다.\n"
-                "암호화 비밀번호는 반드시 기억해 두세요.",
-                fg=FG_SUB, font=("Malgun Gothic", 9),
-            ).pack(pady=(0, 8))
+        header = tk.Frame(self, bg=BG)
+        header.pack(side="top", fill="x")
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(side="bottom", fill="x")
 
-        # 변경/재표시 시에도 저장된 환경(demo/live) 유지
-        self._demo_var.set(self._load_demo())
+        self._lbl(header, "🔑 Bitget API 설정", fg=FG_OK, font=FONT_TITLE).pack(pady=(16, 4))
+        self._lbl(
+            header,
+            "실운영·데모 API를 각각 저장할 수 있습니다. 아래 프로필을 확인하세요.",
+            fg=FG_OK, font=("Malgun Gothic", 9),
+        ).pack(pady=(0, 2))
+        profs = (existing or {}).get("_profiles") or {}
+        self._lbl(
+            header,
+            f"등록 상태 — 실운영: {'✅' if profs.get('live') else '❌'}  "
+            f"데모: {'✅' if profs.get('demo') else '❌'}",
+            fg=FG_SUB, font=("Malgun Gothic", 9),
+        ).pack(pady=(0, 6))
 
-        frame = tk.Frame(self, bg=BG, padx=28)
+        canvas, inner = self._make_scroll_body()
+        frame = tk.Frame(inner, bg=BG, padx=28)
         frame.pack(fill="x")
 
-        # 저장할 API 프로필 선택
-        self._edit_existing = existing if is_edit else None
         self._lbl(frame, "저장할 API 프로필", font=("Malgun Gothic", 10, "bold")).pack(anchor="w", pady=(4, 2))
         pf = tk.Frame(frame, bg=BG)
         pf.pack(fill="x", pady=(0, 6))
@@ -466,79 +595,78 @@ class ApiSetupDialog(tk.Toplevel):
             fg=FG_OK, font=("Malgun Gothic", 9),
         ).pack(anchor="w", pady=(2, 4))
 
-        # 변경 모드: 비밀번호 검증 후이므로 API 값은 평문으로 표시
-        # 이미 검증된 비밀번호가 있으면 재입력 없이 공통으로 재사용
-        shared_pw = ""
-        if is_edit:
-            shared_pw = (
-                (existing or {}).get("password", "")
-                or getattr(self, "_verified_old_pw", "")
-                or ""
-            )
-        reuse_pw = bool(shared_pw)
-
         fields = [
-            ("API Key",    False, "api_key",    existing.get("key", "") if is_edit else ""),
-            ("Secret Key", False, "secret",     existing.get("secret", "") if is_edit else ""),
-            ("Passphrase", False, "passphrase", existing.get("passphrase", "") if is_edit else ""),
+            ("API Key", "api_key", existing.get("key", "") if is_edit else ""),
+            ("Secret Key", "secret", existing.get("secret", "") if is_edit else ""),
+            ("Passphrase", "passphrase", existing.get("passphrase", "") if is_edit else ""),
         ]
-        for label, masked, key, default in fields:
-            self._lbl(frame, label, font=("Malgun Gothic", 10, "bold")).pack(anchor="w", pady=(10, 2))
-            e = self._entry(frame, show="●" if masked else "")
-            e.pack(fill="x", ipady=7)
+        for label, key, default in fields:
+            self._lbl(frame, label, font=("Malgun Gothic", 10, "bold")).pack(anchor="w", pady=(8, 2))
+            e = self._entry(frame)
+            e.pack(fill="x", ipady=6)
             if default:
                 e.insert(0, default)
             self._entries[key] = e
 
-        # 현재 선택된 프로필의 저장값을 입력란에 맞춤
-        if is_edit:
-            self._on_profile_switch()
-
-        if reuse_pw:
-            # 숨김 필드로 공통 비밀번호 유지 (실운영↔데모 전환 시에도 동일)
-            for key, val in (("enc_pw", shared_pw), ("enc_pw2", shared_pw)):
-                e = self._entry(frame, show="●")
-                e.insert(0, val)
-                e.pack_forget()
-                self._entries[key] = e
-            self._lbl(
-                frame,
-                "※ 암호화 비밀번호는 이미 확인됨 — 실운영·데모 키에 동일하게 사용합니다.",
-                fg=FG_SUB, font=("Malgun Gothic", 8),
-            ).pack(anchor="w", pady=(10, 0))
-            self._entries["passphrase"].bind("<Return>", lambda _: self._on_save())
-        else:
-            for label, key in (
-                ("암호화 비밀번호 (실운영·데모 공통)", "enc_pw"),
-                ("비밀번호 확인", "enc_pw2"),
-            ):
-                self._lbl(frame, label, font=("Malgun Gothic", 10, "bold")).pack(
-                    anchor="w", pady=(10, 2)
-                )
-                e = self._entry(frame, show="●")
-                e.pack(fill="x", ipady=7)
-                self._entries[key] = e
-            self._entries["enc_pw2"].bind("<Return>", lambda _: self._on_save())
-
-        if is_edit:
+        if is_edit and not fresh:
             self._lbl(
                 frame,
                 "※ 기존 값이 표시됩니다. 필요한 항목만 수정 후 저장하세요.",
                 fg=FG_SUB, font=("Malgun Gothic", 8),
-            ).pack(anchor="w", pady=(6, 0))
-
+            ).pack(anchor="w", pady=(8, 0))
         self._lbl(
             frame,
             "※ 둘 다 등록 시 기본은 실운영(데모 선택 가능). 하나만 있으면 해당 모드만 사용.",
             fg=FG_SUB, font=("Malgun Gothic", 8),
-        ).pack(anchor="w", pady=(10, 4))
+        ).pack(anchor="w", pady=(6, 8))
 
-        # 메시지 + 버튼 (바로 아래)
-        tk.Label(self, textvariable=self._msg_var,
-                 fg=FG_ERR, bg=BG, font=("Malgun Gothic", 9)).pack(pady=(2, 0))
+        foot = tk.Frame(footer, bg=BG, padx=28)
+        foot.pack(fill="x")
+        if reuse_pw:
+            for key, val in (("enc_pw", shared_pw), ("enc_pw2", shared_pw)):
+                e = self._entry(foot, show="●")
+                e.insert(0, val)
+                self._entries[key] = e
+            self._lbl(
+                foot,
+                "※ 암호화 비밀번호는 실운영·데모 공통으로 이미 입력됐습니다.",
+                fg=FG_SUB, font=("Malgun Gothic", 8),
+            ).pack(anchor="w", pady=(8, 0))
+            self._entries["passphrase"].bind("<Return>", lambda _: self._on_save())
+        else:
+            rule = tk.Frame(foot, bg="#6a6a6a", height=1)
+            rule.pack(fill="x", pady=(12, 8))
+            rule.pack_propagate(False)
+            self._lbl(
+                foot, "암호화 비밀번호 (실운영·데모 공통)",
+                font=("Malgun Gothic", 10, "bold"),
+            ).pack(anchor="w", pady=(8, 2))
+            pw_entry = self._entry(foot, show="●")
+            pw_entry.pack(fill="x", ipady=6)
+            self._entries["enc_pw"] = pw_entry
+            self._lbl(
+                foot, "암호화 비밀번호 확인",
+                font=("Malgun Gothic", 10, "bold"),
+            ).pack(anchor="w", pady=(8, 2))
+            pw_confirm = self._entry(foot, show="●")
+            pw_confirm.pack(fill="x", ipady=6)
+            self._entries["enc_pw2"] = pw_confirm
+            pw_confirm.bind("<Return>", lambda _: self._on_save())
+            self._lbl(
+                foot,
+                "※ 실운영·데모를 바꿔도 이 비밀번호는 그대로입니다. 두 입력이 같아야 저장됩니다.",
+                fg=FG_SUB, font=("Malgun Gothic", 8),
+            ).pack(anchor="w", pady=(6, 0))
 
-        btn_frame = tk.Frame(self, bg=BG)
-        btn_frame.pack(pady=(4, 16))
+        self._msg_lbl = tk.Label(
+            footer, textvariable=self._msg_var,
+            fg=FG_ERR, bg=BG, font=("Malgun Gothic", 9),
+            wraplength=440, justify="center",
+        )
+        self._msg_lbl.pack(pady=(6, 0))
+
+        btn_frame = tk.Frame(footer, bg=BG)
+        btn_frame.pack(pady=(6, 14))
         RoundedButton(
             btn_frame, text="✅  저장 및 완료",
             command=self._on_save,
@@ -554,94 +682,147 @@ class ApiSetupDialog(tk.Toplevel):
             font=FONT, parent_bg=BG,
         ).pack(side="left", padx=6)
 
+        self._active_profile = "demo" if self._profile_demo_var.get() else "live"
+        self._on_profile_switch()
+        self._entries["api_key"].focus_set()
+        self._fit_scroll_window(canvas, inner)
+
+    def _api_field_values(self) -> dict[str, str]:
+        return {
+            field: (self._entries[field].get() if field in self._entries else "")
+            for field in ("api_key", "secret", "passphrase")
+        }
+
+    def _fill_api_fields(self, values: dict[str, str]) -> None:
+        for field in ("api_key", "secret", "passphrase"):
+            entry = self._entries.get(field)
+            if entry is None:
+                continue
+            entry.delete(0, "end")
+            text = values.get(field, "")
+            if text:
+                entry.insert(0, text)
+
+    def _stash_profile_draft(self, profile: str) -> None:
+        drafts = getattr(self, "_profile_drafts", None)
+        if drafts is None or profile not in drafts:
+            return
+        drafts[profile] = self._api_field_values()
+
     def _on_profile_switch(self) -> None:
-        """실운영/데모 라디오 전환 시 해당 슬롯에 저장된 키를 입력란에 표시"""
+        """실운영/데모 전환 시 해당 슬롯 값만 표시. 수정 화면과 같다."""
+        if "api_key" not in self._entries:
+            return
+
+        new_profile = "demo" if self._profile_demo_var.get() else "live"
+        old = getattr(self, "_active_profile", None)
+        if old and old != new_profile:
+            self._stash_profile_draft(old)
+        self._active_profile = new_profile
+        label = "데모" if new_profile == "demo" else "실운영"
+
         pw = (
             getattr(self, "_verified_old_pw", "")
             or (self._edit_existing or {}).get("password", "")
             or ""
         )
-        if not pw:
-            # 최초 등록: 전환해도 불러올 저장값 없음
-            return
-        if "api_key" not in self._entries:
-            return
+        from utils.crypto import api_config_exists, load_api_config
+        if pw and api_config_exists():
+            try:
+                creds = load_api_config(pw, profile=new_profile)
+                values = {
+                    "api_key": creds.get("key", ""),
+                    "secret": creds.get("secret", ""),
+                    "passphrase": creds.get("passphrase", ""),
+                }
+                self._fill_api_fields(values)
+                self._profile_drafts[new_profile] = values
+                self._set_msg(f"✅ {label} 슬롯 저장값을 불러왔습니다.")
+                return
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                self._set_msg(f"❌ 키 불러오기 실패: {exc}")
+                return
 
-        from utils.crypto import load_api_config
-        profile = "demo" if self._profile_demo_var.get() else "live"
-        label = "데모" if profile == "demo" else "실운영"
-        try:
-            creds = load_api_config(pw, profile=profile)
-            for field, src in (
-                ("api_key", "key"),
-                ("secret", "secret"),
-                ("passphrase", "passphrase"),
-            ):
-                e = self._entries.get(field)
-                if e is None:
-                    continue
-                e.delete(0, "end")
-                e.insert(0, creds.get(src, ""))
-            self._msg_var.set(f"✅ {label} 슬롯 저장값을 불러왔습니다.")
-        except FileNotFoundError:
-            for field in ("api_key", "secret", "passphrase"):
-                e = self._entries.get(field)
-                if e is not None:
-                    e.delete(0, "end")
-            self._msg_var.set(f"ℹ️ {label} 슬롯은 비어 있습니다. 새로 입력하세요.")
-        except Exception as exc:
-            self._msg_var.set(f"❌ 키 불러오기 실패: {exc}")
+        draft = self._profile_drafts.get(new_profile) or {
+            "api_key": "", "secret": "", "passphrase": "",
+        }
+        self._fill_api_fields(draft)
+        if any(draft.values()):
+            self._set_msg(f"ℹ️ {label}에 입력 중인 값을 표시합니다.")
+        else:
+            self._set_msg(f"ℹ️ {label} 슬롯은 비어 있습니다. 새로 입력하세요.")
 
     # ── 저장 ─────────────────────────────────────────────────────────────────
     def _on_save(self):
         vals = {k: e.get().strip() for k, e in self._entries.items()
                 if k != "cur_pw"}
 
-        if not vals.get("api_key"):
-            self._msg_var.set("❌ API Key를 입력하세요.")
-            return
-        if not vals.get("secret"):
-            self._msg_var.set("❌ Secret Key를 입력하세요.")
-            return
-        if not vals.get("passphrase"):
-            self._msg_var.set("❌ Passphrase를 입력하세요.")
-            return
         if not vals.get("enc_pw"):
-            self._msg_var.set("❌ 암호화 비밀번호를 입력하세요.")
+            self._set_msg("❌ 암호화 비밀번호를 입력하세요.")
             return
-        if vals["enc_pw"] != vals.get("enc_pw2", ""):
-            self._msg_var.set("❌ 비밀번호가 일치하지 않습니다.")
-            return
+        if "enc_pw2" in self._entries and self._entries["enc_pw2"].winfo_ismapped():
+            if not vals.get("enc_pw2"):
+                self._set_msg("❌ 암호화 비밀번호 확인을 입력하세요.")
+                return
+            if vals["enc_pw"] != vals["enc_pw2"]:
+                self._set_msg("❌ 비밀번호가 일치하지 않습니다.")
+                return
         if len(vals["enc_pw"]) < 6:
-            self._msg_var.set("❌ 비밀번호는 6자 이상이어야 합니다.")
+            self._set_msg("❌ 비밀번호는 6자 이상이어야 합니다.")
+            return
+
+        # 화면에 보이는 슬롯을 초안에 반영한 뒤, 입력이 끝난 슬롯을 모두 저장한다.
+        current = self._active_profile or (
+            "demo" if self._profile_demo_var.get() else "live"
+        )
+        self._stash_profile_draft(current)
+        labels = {"live": "실운영", "demo": "데모"}
+        ready: list[tuple[str, dict[str, str]]] = []
+        partial: list[str] = []
+        for profile in ("live", "demo"):
+            raw = self._profile_drafts.get(profile) or {}
+            slot = {k: (raw.get(k) or "").strip() for k in ("api_key", "secret", "passphrase")}
+            filled = [k for k, v in slot.items() if v]
+            if len(filled) == 3:
+                ready.append((profile, slot))
+            elif filled:
+                partial.append(labels[profile])
+        if partial:
+            self._set_msg(f"❌ {', '.join(partial)} 입력이 끝나지 않았습니다. 세 항목을 모두 입력하세요.")
+            return
+        if not ready:
+            self._set_msg("❌ 실운영 또는 데모 API를 입력하세요.")
             return
 
         try:
             from utils.crypto import save_api_config, api_config_exists, verify_password
-            profile = "demo" if self._profile_demo_var.get() else "live"
 
             if api_config_exists() and not verify_password(vals["enc_pw"]):
-                self._msg_var.set("❌ 기존 파일과 암호화 비밀번호가 다릅니다.")
+                self._set_msg("❌ 기존 파일과 암호화 비밀번호가 다릅니다.")
                 return
 
-            save_api_config(
-                vals["api_key"], vals["secret"], vals["passphrase"],
-                vals["enc_pw"], profile=profile,
-            )
+            for profile, slot in ready:
+                save_api_config(
+                    slot["api_key"], slot["secret"], slot["passphrase"],
+                    vals["enc_pw"], profile=profile,
+                )
 
             self.saved = True
-            plabel = "데모" if profile == "demo" else "실운영"
+            self.saved_password = vals["enc_pw"]
+            saved_labels = ", ".join(labels[p] for p, _ in ready)
             messagebox.showinfo(
                 "저장 완료",
-                f"✅ {plabel} API가 저장됐습니다.\n"
-                f"({plabel} 인스턴스를 (재)시작하면 적용됩니다)\n\n"
+                f"✅ {saved_labels} API가 저장됐습니다.\n"
+                "해당 인스턴스를 (재)시작하면 적용됩니다.\n\n"
                 "암호화 비밀번호는 실운영·데모 공통입니다.\n"
                 "반드시 기억해두세요.",
             )
             self.destroy()
 
         except Exception as exc:
-            self._msg_var.set(f"❌ 저장 실패: {exc}")
+            self._set_msg(f"❌ 저장 실패: {exc}")
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1288,15 +1469,15 @@ class LauncherWindow:
         title = "Bitget API 초기 설정 (필수)" if first_time else "Bitget API 설정 변경"
         dlg = ApiSetupDialog(self.root, title=title)
         self.root.wait_window(dlg)
-        self.enc_password = None   # 비밀번호/키가 바뀌었을 수 있으므로 다시 확인
         self._refresh_api_status()
-        # 저장 직후 비밀번호를 다시 받으면 패널 활성 상태를 바로 반영
-        if dlg.saved:
-            pw = self.get_password()
-            if pw:
-                self.refresh_panel_availability(pw)
-            for p in self.panels.values():
-                p.refresh_info()
+        if not dlg.saved:
+            return
+        # 방금 저장에 쓴 비밀번호를 세션에 둔다. 저장 직후 다시 묻지 않는다.
+        if dlg.saved_password:
+            self.enc_password = dlg.saved_password
+            self.refresh_panel_availability(dlg.saved_password)
+        for p in self.panels.values():
+            p.refresh_info()
 
     def get_password(self) -> str | None:
         """암호화 비밀번호 — 세션 내 한 번만 입력 (두 패널 공용)"""
