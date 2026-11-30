@@ -403,7 +403,14 @@ def _render_grid_status(s, entry: dict) -> None:
     c1, c2, c3 = st.columns(3)
     c1.metric("계좌 손실 간격", f"{base * 100:.2f}%")
     c2.metric(f"가격 간격 ({lev}x)", f"{px:.3f}%")
-    c3.metric("다음 행동", getattr(s, "next_action_ko", "") or "대기")
+    held = float(s.long_qty or 0) > 0 or float(s.short_qty or 0) > 0
+    action = str(getattr(s, "next_action_ko", "") or "")
+    if not action:
+        action = "포지션 유지" if held else "대기"
+    c3.metric("다음 행동", action)
+    status = str(getattr(s, "cycle_status_ko", "") or "")
+    if status:
+        st.caption(status)
     if live_base and abs(live_base - float(strat["base_interval"])) > 1e-6:
         st.caption("화면의 저장 전 값과 엔진이 적용 중인 간격이 다릅니다. 설정 저장을 누르면 엔진이 다시 겁니다.")
     elif not bool(s.is_running):
@@ -633,13 +640,23 @@ def render_live():
             st.warning(f"필요 증거금 ≈ {need:,.2f} USDT · 사용 가능 {avail:,.2f} USDT "
                        "→ 주문이 거절될 수 있습니다.")
 
-    if not running:
+    if running and in_position:
+        held_bits = []
+        if has_long:
+            held_bits.append(f"롱 {s.long_qty:.4f} @ {s.long_avg_price:,.4f}")
+        if has_short:
+            held_bits.append(f"숏 {s.short_qty:.4f} @ {s.short_avg_price:,.4f}")
+        st.success(
+            "Bitget 기준으로 포지션 진행 중 · "
+            + " · ".join(held_bits)
+            + ". 전략이 이 포지션을 이어서 관리합니다."
+        )
+    elif not running:
         st.info("런처에서 이 인스턴스를 실행한 뒤 시작하세요. 위의 값은 미리 저장해 둘 수 있습니다.")
         st.button("▶ 시작", type="primary", disabled=True, key="trade_start_off",
                   help="엔진이 실행 중일 때만 시작할 수 있습니다.")
-    elif in_position or mismatch or too_small:
-        help_msg = ("이미 포지션이 있습니다. 청산 뒤에 다시 시작하세요." if in_position
-                    else "엔진의 종목과 다릅니다. 저장 후 엔진을 다시 시작하세요." if mismatch
+    elif mismatch or too_small:
+        help_msg = ("엔진의 종목과 다릅니다. 저장 후 엔진을 다시 시작하세요." if mismatch
                     else "첫 진입 금액이 최소 주문보다 작습니다.")
         st.button("▶ 시작", type="primary", disabled=True, key="trade_start_blocked", help=help_msg)
     else:

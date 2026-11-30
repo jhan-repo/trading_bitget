@@ -526,6 +526,8 @@ def test_start_adopts_existing_bitget_position(env) -> None:
             assert st.long_qty == 0.01
             assert st.awaiting_entry is False
             assert st.initial_direction == "long"
+            assert st.cycle_status_ko == "Bitget 기준으로 포지션 진행 중"
+            assert st.next_action_ko == "포지션 유지"
             assert len(rest.calls) == 0  # 새로 주문하지 않고 인수만
         finally:
             strat.is_active = False
@@ -628,6 +630,7 @@ def test_existing_exchange_position_is_adopted_at_start(env) -> None:
             await _wait_for(lambda: strat._tracker.short_qty > 0)
             assert strat._tracker.short_avg_price == 60000.0
             assert not strat._awaiting_entry     # 이미 포지션이 있으면 방향 선택을 기다리지 않는다
+            assert shared.get_state().cycle_status_ko == "Bitget 기준으로 포지션 진행 중"
             assert len(rest.calls) == 0          # 새 주문 없음
         finally:
             strat.is_active = False

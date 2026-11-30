@@ -86,6 +86,9 @@ class Decision:
             return "진 쪽만 축소 (순수량은 이미 이긴 쪽)"
         if self.action == "scale" and self.add_winner and not self.reduce_loser:
             return "이긴 쪽 진입"
+        # 보유 중인데 이번 틱에 낼 주문이 없으면 '대기'(첫 진입 대기)와 구분한다.
+        if self.action == "wait" and self.phase in ("lead", "ride", "scale"):
+            return "포지션 유지"
         return _ACTION_KO.get(self.action, self.action)
 
 

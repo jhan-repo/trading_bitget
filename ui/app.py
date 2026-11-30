@@ -27,8 +27,15 @@ def render_sidebar_status() -> None:
     try:
         from ui.state import get_state
         s = get_state()
-        if s.is_running and not s.is_paused:
+        holding = float(s.long_qty or 0) > 0 or float(s.short_qty or 0) > 0
+        if s.is_running and not s.is_paused and holding:
+            st.success("🟢 실행 중 · Bitget 포지션 진행 중")
+        elif s.is_running and not s.is_paused and s.awaiting_entry:
+            st.success("🟢 실행 중 · 첫 진입 대기")
+        elif s.is_running and not s.is_paused:
             st.success("🟢 실행 중")
+        elif s.is_paused and holding:
+            st.warning("🟡 일시 정지 · Bitget 포지션 유지")
         elif s.is_paused:
             st.warning("🟡 일시 정지")
         else:

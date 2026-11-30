@@ -288,6 +288,7 @@ class GridMartingaleStrategy(BaseStrategy):
         shared.update_state(
             is_running=True, paper_mode=False,
             symbol=self.symbol, awaiting_entry=self._awaiting_entry,
+            cycle_status_ko=self._cycle_status_text(),
             initial_direction=self.initial_direction,
             first_entry_usdt=self.first_entry_usdt,
             lot_multiplier=float(self.lot_multiplier),
@@ -377,6 +378,7 @@ class GridMartingaleStrategy(BaseStrategy):
             self.initial_direction = ""
             shared.update_state(
                 awaiting_entry=True, initial_direction="",
+                cycle_status_ko=self._cycle_status_text(),
                 long_grid_price=0.0, short_grid_price=0.0,
             )
             if reason == "start":
@@ -396,14 +398,22 @@ class GridMartingaleStrategy(BaseStrategy):
 
         return True
 
+    def _cycle_status_text(self) -> str:
+        """대시보드에 올릴 한 줄. Bitget 수량이 있으면 진행 중, 없으면 첫 진입 대기."""
+        if self._tracker and not self._tracker.is_flat and not self._awaiting_entry:
+            return "Bitget 기준으로 포지션 진행 중"
+        if self._awaiting_entry:
+            return "첫 진입 대기"
+        return ""
+
     async def _adopt_tracker_positions(
         self, positions: list, *, reason: str = "",
     ) -> None:
         """거래소 조회 결과를 이미 트래커에 반영한 뒤, 전략을 진입 중 상태로 연결한다."""
         if not self._tracker or self._tracker.is_flat:
             return
-        sides = [p["side"] for p in positions if p.get("side") in ("long", "short")]
-        self.initial_direction = "long" if "long" in sides else "short"
+        # 방향은 조회 리스트가 아니라 이미 반영된 Bitget 수량으로 정한다.
+        self.initial_direction = "long" if self._tracker.long_qty > 0 else "short"
         self._leader = self.initial_direction
         # 인수 시점의 방향봉은 진입 봉이다. 그 종가를 본전 이탈로 세지 않는다.
         now_ms = int(time.time() * 1000)
@@ -424,13 +434,26 @@ class GridMartingaleStrategy(BaseStrategy):
         shared.update_state(
             awaiting_entry=False,
             initial_direction=self.initial_direction,
+            leader_side=self._leader,
+            cycle_status_ko=self._cycle_status_text(),
+            hedge_phase="lead",
+            next_action="wait",
+            next_action_ko="포지션 유지",
         )
-        for p in positions:
-            if p.get("side") not in ("long", "short"):
+        ex_sides = [
+            str(p.get("side")) for p in (positions or [])
+            if p.get("side") in ("long", "short")
+        ]
+        for side, qty, avg, liq in (
+            ("long", self._tracker.long_qty, self._tracker.long_avg_price, self._tracker.long_liq_price),
+            ("short", self._tracker.short_qty, self._tracker.short_avg_price, self._tracker.short_liq_price),
+        ):
+            if qty <= 0:
                 continue
             async_logger.info(
-                f"[{self.symbol}] Bitget 포지션 연결({reason}) {p['side']} "
-                f"qty={p['qty']} avg={p['avg_price']} liq={p['liq_price']}",
+                f"[{self.symbol}] Bitget 포지션 연결({reason}) {side} "
+                f"qty={qty} avg={avg} liq={liq} "
+                f"조회={','.join(ex_sides) or side} — 전략을 이어서 진행",
                 "Strategy01",
             )
 
@@ -585,7 +608,10 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._ensure_basket()
             if not await self._initial_entry():
                 self._awaiting_entry = True
-                shared.update_state(awaiting_entry=True, initial_direction="")
+                shared.update_state(
+                    awaiting_entry=True, initial_direction="",
+                    cycle_status_ko=self._cycle_status_text(),
+                )
         finally:
             self._entry_inflight = False
 
@@ -1018,6 +1044,9 @@ class GridMartingaleStrategy(BaseStrategy):
         while self._commit_depth > 0:
             await asyncio.sleep(0)
 
+        if self._awaiting_entry and self._tracker and not self._tracker.is_flat:
+            # 시작 동기화를 놓쳐도, Bitget 에 수량이 있으면 첫 진입 대기로 두지 않는다.
+            await self._adopt_tracker_positions([], reason="ticker")
         if self._awaiting_entry:
             return
 
@@ -1916,6 +1945,7 @@ class GridMartingaleStrategy(BaseStrategy):
             hedge_phase=decision.phase,
             next_action=decision.action,
             next_action_ko=decision.label_ko(),
+            cycle_status_ko=self._cycle_status_text(),
             scale_price=self._scale_level,
             leader_side=self._leader,
             base_interval=self.base_interval,
@@ -2169,7 +2199,11 @@ class GridMartingaleStrategy(BaseStrategy):
                 await self._start_new_cycle()
             else:
                 self._awaiting_entry = True
-                shared.update_state(awaiting_entry=True, initial_direction="")
+                shared.update_state(
+                    awaiting_entry=True, initial_direction="",
+                    cycle_status_ko=self._cycle_status_text(),
+                    next_action="wait", next_action_ko="대기", hedge_phase="flat",
+                )
         except Exception as exc:
             async_logger.error(f"바스켓 청산 오류: {exc}", "Strategy01")
             shared.set_error(f"바스켓 청산 오류: {exc}")
@@ -2205,6 +2239,9 @@ class GridMartingaleStrategy(BaseStrategy):
             if not await self._initial_entry():
                 # 자동 재진입 실패 → 대시보드에서 방향을 다시 고를 수 있게 대기 상태로
                 self._awaiting_entry = True
-                shared.update_state(awaiting_entry=True, initial_direction="")
+                shared.update_state(
+                    awaiting_entry=True, initial_direction="",
+                    cycle_status_ko=self._cycle_status_text(),
+                )
         finally:
             self._entry_inflight = False

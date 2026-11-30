@@ -127,6 +127,7 @@ class SharedState:
     strategy_name: str = "strategy_01"
     engine_start_time: float = 0.0
     awaiting_entry: bool = False       # 대시보드에서 첫 진입 방향을 기다리는 중
+    cycle_status_ko: str = ""           # 첫 진입 대기 / Bitget 기준으로 포지션 진행 중
     initial_direction: str = ""         # 이번 사이클에 고른 첫 진입 방향 long/short
     first_entry_usdt: float = 0.0       # 첫 진입 금액(USDT, 명목가치). 0 이면 initial_lot 사용
     lot_multiplier: float = 1.2         # 마틴게일 배수 (대시보드 안내용)
