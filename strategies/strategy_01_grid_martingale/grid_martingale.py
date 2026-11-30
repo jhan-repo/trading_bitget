@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from typing import Dict, Any, List, Optional
 
 from strategies.base_strategy import BaseStrategy
@@ -19,10 +20,15 @@ from strategies.strategy_01_grid_martingale.trend_detector import (
 from strategies.strategy_01_grid_martingale.config_defaults import get_defaults
 from strategies.strategy_01_grid_martingale.even_break import (
     even_break_price,
+    extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
     ratchet_stop,
     trail_armed,
+)
+from strategies.strategy_01_grid_martingale.position_stop import (
+    WorkingStop,
+    plan_exchange_stop,
 )
 from strategies.strategy_01_grid_martingale.hedge_cycle import (
     CycleView,
@@ -66,6 +72,8 @@ _SYNC_INTERVAL_SEC = 5.0
 _GRID_RETRY_SEC = 0.5
 # post_only 지정가가 이 시간 안에 체결되지 않으면 취소하고, 아직 가격이 그리드 밖이면 새로 낸다.
 _GRID_MAKER_TIMEOUT_SEC = 2.0
+# 거래소 스탑 수정이 거절되면 틱마다 다시 두드리지 않는다.
+_STOP_RETRY_SEC = 1.0
 
 
 class GridMartingaleStrategy(BaseStrategy):
@@ -202,6 +210,13 @@ class GridMartingaleStrategy(BaseStrategy):
         self._last_fill_ts: float = 0.0
         self._bg_tasks: set = set()
 
+    @staticmethod
+    def _blank_ex_stop() -> Dict[str, Any]:
+        return {
+            "order_id": "", "client_oid": "", "price": 0.0,
+            "qty": 0.0, "avg": 0.0, "even_break": 0.0,
+        }
+
     def _reset_trail_book(self) -> None:
         self._long_open_fee = 0.0
         self._short_open_fee = 0.0
@@ -211,6 +226,12 @@ class GridMartingaleStrategy(BaseStrategy):
         self._short_peak = 0.0
         self._long_stop = 0.0
         self._short_stop = 0.0
+        self._ex_stop = {
+            "long": self._blank_ex_stop(),
+            "short": self._blank_ex_stop(),
+        }
+        self._stop_busy = {"long": False, "short": False}
+        self._stop_next_try = {"long": 0.0, "short": 0.0}
 
     def _reset_side_book(self, side: str) -> None:
         if side == "long":
@@ -233,6 +254,9 @@ class GridMartingaleStrategy(BaseStrategy):
         self._stop_logged[side] = 0.0
         self._pending_kind[side] = ""
         self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
+        # 전량이 비면 거래소 스탑도 남기지 않는다. 아이디를 지우기 전에 취소를 건다.
+        if self._ex_stop.get(side, {}).get("order_id"):
+            self._schedule_exchange_stop(side, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     def _clear_shift(self) -> None:
         self._under_bars = {"long": 0, "short": 0}
@@ -356,10 +380,18 @@ class GridMartingaleStrategy(BaseStrategy):
         had_short = self._tracker.short_qty > 0
         was_awaiting = self._awaiting_entry
         self._tracker.update_from_exchange(positions)
-        if had_long and self._tracker.long_qty <= 0:
-            self._reset_side_book("long")
-        if had_short and self._tracker.short_qty <= 0:
-            self._reset_side_book("short")
+        stop_filled = {"long": False, "short": False}
+        for side, had in (("long", had_long), ("short", had_short)):
+            if not had or self._qty(side) > 0:
+                continue
+            # 스탑 체결인지 먼저 본다. 그 다음에 장부를 지워야 주문 번호를 잃지 않는다.
+            stop_filled[side] = await self._exchange_stop_was_filled(side)
+            await self._cancel_resting(side)
+            if stop_filled[side]:
+                self._forget_exchange_stop(side)
+            else:
+                await self._cancel_exchange_stop(side)
+            self._reset_side_book(side)
 
         price = self._last_ticker_price
         if price > 0:
@@ -390,12 +422,23 @@ class GridMartingaleStrategy(BaseStrategy):
         # 운영 중 Bitget 에서 외부 청산되면 사이클을 끝내고 대기로 전환
         if (became_flat and not self._awaiting_entry and not self._cycling
                 and not self._closing_side and reason != "start"):
-            async_logger.warning(
-                f"[{self.symbol}] Bitget 포지션이 사라짐 ({reason or 'sync'}) "
-                f"— 외부 청산으로 간주, 대시보드 대기로 전환",
-                "Strategy01",
-            )
-            await self._execute_basket_close("manual", restart=False)
+            ours = stop_filled["long"] or stop_filled["short"]
+            if ours:
+                net = self._basket.net_pnl if self._basket else 0.0
+                result = "tp" if net >= 0 else "sl"
+                async_logger.info(
+                    f"[{self.symbol}] 거래소 스탑 체결로 포지션이 비었습니다 — "
+                    f"바스켓 마감({result}) 후 재진입 규칙을 따릅니다",
+                    "Strategy01",
+                )
+                await self._execute_basket_close(result, restart=True)
+            else:
+                async_logger.warning(
+                    f"[{self.symbol}] Bitget 포지션이 사라짐 ({reason or 'sync'}) "
+                    f"— 외부 청산으로 간주, 대시보드 대기로 전환",
+                    "Strategy01",
+                )
+                await self._execute_basket_close("manual", restart=False)
 
         return True
 
@@ -1173,7 +1216,11 @@ class GridMartingaleStrategy(BaseStrategy):
 
     async def _advance_trail_stops(self, price: float) -> None:
         """고점(저점)이 움직일 때마다 스탑을 올리고, 닿으면 그 방향을 청산한다."""
-        if not self.profit_trail or not self._tracker or not self._order_mgr or price <= 0:
+        if not self._tracker or not self._order_mgr or price <= 0:
+            return
+        if not self.profit_trail:
+            for side in ("long", "short"):
+                self._schedule_exchange_stop(side, 0.0, 0.0, 0.0, 0.0, price)
             return
         if self._tracker.long_qty > 0:
             await self._advance_side_stop("long", price)
@@ -1202,18 +1249,21 @@ class GridMartingaleStrategy(BaseStrategy):
             funding = self._short_funding
         if qty <= 0 or avg <= 0 or peak <= 0:
             self._trail_hit[side] = False
+            self._schedule_exchange_stop(side, 0.0, 0.0, 0.0, 0.0, price)
             return
         move_pct = abs(peak - avg) / avg
-        # 진입 직후 수수료 수준의 작은 등락으로 바로 청산되지 않도록, 충분히 움직인 뒤에만 가동
-        if not trail_armed(move_pct, self.trail_activate_pct, stored):
+        eb = even_break_price(
+            side, avg, qty, open_fee, funding, self.taker_fee_rate,
+        )
+        # 수수료를 못 넘는 등락에는 스탑을 걸지 않는다. 본전을 넘겼거나,
+        # 이미 걸린 스탑·가동 비율을 넘긴 뒤에는 본전 또는 더 이익인 잠금을 유지한다.
+        cleared = extreme_cleared_even_break(side, peak, eb)
+        if not trail_armed(move_pct, self.trail_activate_pct, stored) and not cleared:
             self._trail_hit[side] = False
             return
         ratio = lock_ratio_for_move(
             move_pct, self.trail_large_profit_pct,
             self.trail_keep_large, self.trail_keep_small,
-        )
-        eb = even_break_price(
-            side, avg, qty, open_fee, funding, self.taker_fee_rate,
         )
         stop, hit = ratchet_stop(side, avg, peak, price, stored, ratio, eb)
         if side == "long":
@@ -1242,6 +1292,206 @@ class GridMartingaleStrategy(BaseStrategy):
                 )
         elif not self._trail_hit[side]:
             self._stop_logged[side] = 0.0
+        # 엔진 스탑과 같은 가격을 거래소에 둔다. 틱의 주문 루프에서는 기다리지 않는다.
+        self._schedule_exchange_stop(side, stop, qty, avg, eb, price)
+
+    def _schedule_exchange_stop(
+        self,
+        side: str,
+        desired: float,
+        qty: float,
+        avg: float,
+        even_break: float,
+        market: float,
+    ) -> None:
+        """거래소 스탑을 걸거나 더 이익인 가격으로만 고친다. 같은 가격이면 아무것도 안 한다."""
+        if side not in ("long", "short"):
+            return
+        rest = getattr(self, "_rest", None)
+        if rest is None or not hasattr(rest, "place_position_stop"):
+            return
+        info = self._ex_stop.get(side) or self._blank_ex_stop()
+        working: Optional[WorkingStop] = None
+        if info.get("order_id") and float(info.get("price") or 0) > 0:
+            working = WorkingStop(
+                order_id=str(info.get("order_id") or ""),
+                price=float(info.get("price") or 0),
+                qty=float(info.get("qty") or 0),
+                avg=float(info.get("avg") or 0),
+                even_break=float(info.get("even_break") or 0),
+            )
+        eps = max(abs(avg or market or desired) * 1e-8, 1e-6)
+        creep = max(abs(desired or market or avg) * 0.0001, eps)
+        action = plan_exchange_stop(
+            side, desired, market, qty, avg, even_break, working,
+            eps=eps, creep=creep,
+        )
+        if action == "keep":
+            return
+        if self._stop_busy.get(side) or time.time() < self._stop_next_try.get(side, 0.0):
+            return
+        self._stop_busy[side] = True
+        self._spawn(self._apply_exchange_stop(
+            side, action, desired, qty, avg, even_break,
+        ))
+
+    async def _apply_exchange_stop(
+        self,
+        side: str,
+        action: str,
+        desired: float,
+        qty: float,
+        avg: float,
+        even_break: float,
+    ) -> None:
+        try:
+            rest = getattr(self, "_rest", None)
+            if rest is None:
+                return
+            if action == "cancel":
+                await self._cancel_exchange_stop(side)
+                return
+            if action == "place":
+                finder = getattr(rest, "find_position_stop", None)
+                found = await finder(self.symbol, side) if finder else None
+                if isinstance(found, dict) and found.get("order_id"):
+                    self._remember_exchange_stop(
+                        side, str(found.get("order_id") or ""),
+                        str(found.get("client_oid") or ""),
+                        float(found.get("trigger_price") or desired),
+                        qty, avg, even_break,
+                    )
+                    return
+                client_oid = f"tb_sl{uuid.uuid4().hex[:12]}"
+                if self._order_mgr is not None:
+                    self._order_mgr._by_client[client_oid] = (side, "close")
+                placed = await rest.place_position_stop(
+                    self.symbol, side, desired, client_oid, even_break=even_break,
+                )
+                order_id = str((placed or {}).get("order_id") or "")
+                if not order_id:
+                    raise RuntimeError("포지션 스탑 응답에 order_id 가 없습니다")
+                trigger = float((placed or {}).get("trigger_price") or desired)
+                if self._order_mgr is not None:
+                    self._order_mgr._meta[order_id] = (side, "close")
+                self._remember_exchange_stop(
+                    side, order_id, str((placed or {}).get("client_oid") or client_oid),
+                    trigger, qty, avg, even_break,
+                )
+                async_logger.info(
+                    f"[{self.symbol}] {side} 거래소 스탑 {trigger:.4f} "
+                    f"(본전 {even_break:.4f}, 수량 {qty})",
+                    "Strategy01",
+                )
+                if self._qty(side) <= 0:
+                    await self._cancel_exchange_stop(side)
+                return
+            if action == "modify":
+                info = self._ex_stop.get(side) or {}
+                ok = await rest.modify_position_stop(
+                    self.symbol,
+                    str(info.get("order_id") or ""),
+                    desired,
+                    str(info.get("client_oid") or ""),
+                    hold_side=side,
+                    even_break=even_break,
+                )
+                if not ok:
+                    self._forget_exchange_stop(side)
+                    self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
+                    return
+                self._remember_exchange_stop(
+                    side, str(info.get("order_id") or ""),
+                    str(info.get("client_oid") or ""),
+                    desired, qty, avg, even_break,
+                )
+                async_logger.info(
+                    f"[{self.symbol}] {side} 거래소 스탑 수정 {desired:.4f} "
+                    f"(본전 {even_break:.4f})",
+                    "Strategy01",
+                )
+        except Exception as exc:
+            async_logger.warning(
+                f"[{self.symbol}] {side} 거래소 스탑 {action} 실패: {exc}",
+                "Strategy01",
+            )
+            self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
+        finally:
+            self._stop_busy[side] = False
+
+    def _remember_exchange_stop(
+        self,
+        side: str,
+        order_id: str,
+        client_oid: str,
+        price: float,
+        qty: float,
+        avg: float,
+        even_break: float,
+    ) -> None:
+        self._ex_stop[side] = {
+            "order_id": order_id,
+            "client_oid": client_oid,
+            "price": price,
+            "qty": qty,
+            "avg": avg,
+            "even_break": even_break,
+        }
+
+    def _forget_exchange_stop(self, side: str) -> None:
+        if side in ("long", "short"):
+            self._ex_stop[side] = self._blank_ex_stop()
+
+    async def _cancel_exchange_stop(self, side: str) -> bool:
+        info = dict(self._ex_stop.get(side) or {})
+        oid = str(info.get("order_id") or "")
+        coid = str(info.get("client_oid") or "")
+        if not oid and not coid:
+            self._forget_exchange_stop(side)
+            return True
+        rest = getattr(self, "_rest", None)
+        cancel = getattr(rest, "cancel_position_stop", None) if rest is not None else None
+        if cancel is None:
+            self._forget_exchange_stop(side)
+            return True
+        ok = bool(await cancel(order_id=oid, client_oid=coid))
+        if ok:
+            self._forget_exchange_stop(side)
+        else:
+            self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
+        return ok
+
+    async def _cancel_exchange_stops(self) -> None:
+        for side in ("long", "short"):
+            await self._cancel_exchange_stop(side)
+
+    async def _exchange_stop_was_filled(self, side: str) -> bool:
+        info = self._ex_stop.get(side) or {}
+        oid = str(info.get("order_id") or "")
+        if not oid:
+            return False
+        rest = getattr(self, "_rest", None)
+        fn = getattr(rest, "position_stop_status", None) if rest is not None else None
+        if fn is None:
+            return False
+        try:
+            status = str(await fn(oid, self.symbol) or "")
+        except TypeError:
+            try:
+                status = str(await fn(oid) or "")
+            except Exception as exc:
+                async_logger.warning(
+                    f"[{self.symbol}] {side} 거래소 스탑 상태 조회 실패: {exc}",
+                    "Strategy01",
+                )
+                return False
+        except Exception as exc:
+            async_logger.warning(
+                f"[{self.symbol}] {side} 거래소 스탑 상태 조회 실패: {exc}",
+                "Strategy01",
+            )
+            return False
+        return status == "filled"
 
     async def _force_close_side(self, side: str) -> None:
         """대시보드 강제청산 — 해당 방향 미체결 취소 후 전량 시장가 청산.
@@ -1300,6 +1550,8 @@ class GridMartingaleStrategy(BaseStrategy):
         close_qty = round(close_qty, 8)
         if close_qty <= 0:
             return
+        # 우리 시장가 청산과 거래소 스탑이 다음 진입에 남지 않게 먼저 걷는다.
+        await self._cancel_exchange_stop(side)
         # 체결 응답 전에 거래소 포지션이 먼저 0 이 된다. 그 사이 동기화가
         # 우리 청산을 외부 청산으로 보면 자동 재진입이 끊긴다.
         self._closing_side = True
@@ -2206,6 +2458,7 @@ class GridMartingaleStrategy(BaseStrategy):
             return
         self._cycling = True
         try:
+            await self._cancel_exchange_stops()
             for side, oid in list(self._pending.items()):
                 if oid:
                     await self._order_mgr.cancel(oid)
@@ -2270,6 +2523,7 @@ class GridMartingaleStrategy(BaseStrategy):
 
     async def _start_new_cycle(self) -> None:
         """새 바스켓 사이클 시작"""
+        await self._cancel_exchange_stops()
         if self._tracker:
             self._tracker.reset()
         if self._long_grid:
