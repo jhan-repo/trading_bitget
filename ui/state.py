@@ -9,8 +9,10 @@ import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+from zoneinfo import ZoneInfo
 
 
 @dataclass
@@ -149,6 +151,7 @@ class SharedState:
     today_reversals: int = 0
     today_maker_count: int = 0
     today_taker_count: int = 0
+    stats_day: str = ""                 # 오늘 집계가 속한 날짜 (Asia/Seoul, YYYY-MM-DD)
 
     # ── 최근 주문 목록 (최대 50개) ───────────────
     recent_orders: List[Dict[str, Any]] = field(default_factory=list)
@@ -394,6 +397,38 @@ def update_state(**kwargs: Any) -> None:
         for k, v in kwargs.items():
             if hasattr(_state, k):
                 setattr(_state, k, v)
+
+
+def _seoul_today() -> str:
+    return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+
+
+def note_fill_stats(
+    trade_side: str,
+    realized_pnl: Optional[float],
+    fee: float,
+    is_maker: bool,
+) -> None:
+    """체결 한 건을 오늘 집계에 더한다. 손익은 청산이고 값이 있을 때만 더한다."""
+    today = _seoul_today()
+    with _lock:
+        if _state.stats_day != today:
+            _state.stats_day = today
+            _state.today_realized_pnl = 0.0
+            _state.today_fee = 0.0
+            _state.today_net_pnl = 0.0
+            _state.today_trades = 0
+            _state.today_maker_count = 0
+            _state.today_taker_count = 0
+        _state.today_fee += float(fee or 0)
+        if str(trade_side or "") == "close" and realized_pnl is not None:
+            _state.today_realized_pnl += float(realized_pnl)
+        _state.today_net_pnl = _state.today_realized_pnl - _state.today_fee
+        _state.today_trades += 1
+        if is_maker:
+            _state.today_maker_count += 1
+        else:
+            _state.today_taker_count += 1
 
 
 def append_order(order: Dict[str, Any]) -> None:

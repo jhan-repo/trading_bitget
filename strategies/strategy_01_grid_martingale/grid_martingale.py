@@ -1164,8 +1164,11 @@ class GridMartingaleStrategy(BaseStrategy):
             self._spawn(self._delayed_sync())
             return
 
+        booked: Optional[float] = None
         if trade_side == "close":
-            self._book_close(hold_side, qty, price, fee, is_maker)
+            booked = self._book_close(hold_side, qty, price, fee, is_maker)
+            if booked is not None:
+                order["realized_pnl"] = booked
 
         self._tracker.on_order_filled(order)
         # 체결 직후 대시보드에 반영 (다음 ticker / Bitget sync 를 기다리지 않음)
@@ -1197,15 +1200,19 @@ class GridMartingaleStrategy(BaseStrategy):
         await self._order_mgr.record(order)
 
         price_note = " (거래소 체결가 없음 — 현재가로 임시 반영, 동기화 때 교정)" if provisional else ""
+        pnl_note = ""
+        if trade_side == "close" and booked is not None:
+            pnl_note = f" pnl={booked - fee:+.4f}"
         async_logger.info(
             f"[{self.symbol}] 체결 {hold_side.upper()} {trade_side} qty={qty} "
-            f"avg={price} fee={fee:.6f} {'maker' if is_maker else 'taker'}{price_note} id={order_id}",
+            f"avg={price} fee={fee:.6f} {'maker' if is_maker else 'taker'}{pnl_note}{price_note} id={order_id}",
             "Strategy01",
         )
 
         # SharedState 업데이트
-        from ui.state import append_order
+        from ui.state import append_order, note_fill_stats
         append_order(order)
+        note_fill_stats(trade_side, booked, fee, is_maker)
 
         # 텔레그램 알림. 진입이 체결되면 직전 진입 실패 안내는 지운다.
         if trade_side == "open":
@@ -1379,9 +1386,10 @@ class GridMartingaleStrategy(BaseStrategy):
             self._funding_ts = ts
 
     def _book_close(self, side: str, qty: float, price: float,
-                    fee: float, is_maker: bool) -> None:
+                    fee: float, is_maker: bool) -> Optional[float]:
+        """청산 수량의 가격 손익(펀딩 배분 후, 수수료 전). 장부에 없으면 None."""
         if not self._tracker or side not in ("long", "short") or qty <= 0:
-            return
+            return None
         if side == "long":
             before = self._tracker.long_qty
             avg = self._tracker.long_avg_price
@@ -1391,7 +1399,7 @@ class GridMartingaleStrategy(BaseStrategy):
             avg = self._tracker.short_avg_price
             gross = (avg - price) * qty if avg > 0 and price > 0 else 0.0
         if before <= 0:
-            return
+            return None
         share = min(1.0, qty / before)
         if side == "long":
             funding_share = self._long_funding * share
@@ -1403,8 +1411,10 @@ class GridMartingaleStrategy(BaseStrategy):
             self._short_open_fee *= (1.0 - share)
         if share >= 1.0 or before - qty <= 1e-8:
             self._reset_side_book(side)
+        realized = gross - funding_share
         if self._basket:
-            self._basket.record_realized(gross - funding_share, fee, is_maker)
+            self._basket.record_realized(realized, fee, is_maker)
+        return realized
 
     # ── 따라가는 스탑 ─────────────────────────────────────────────────────────
 
@@ -2340,6 +2350,7 @@ class GridMartingaleStrategy(BaseStrategy):
             winner = decision.winner
             if add and winner in ("long", "short") and self._leader and winner != self._leader and self._risk:
                 self._risk.record_reversal()
+                shared.update_state(today_reversals=self._risk.get_today_reversals())
                 if self._risk.check_reversal_limit():
                     async_logger.warning(
                         f"[{self.symbol}] 하루 방향전환 한도 — 이긴 쪽 추가는 멈추고 진 쪽만 줄입니다",

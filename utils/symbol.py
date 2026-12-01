@@ -40,6 +40,27 @@ def to_ccxt_symbol(symbol: str) -> str:
     return f"{s}/USDT:USDT"
 
 
+def symbol_query_keys(symbol: str) -> list[str]:
+    """DB에 저장된 종목과 화면의 짧은 이름을 같이 찾는다.
+
+    주문·바스켓은 `BTC/USDT:USDT` 로 저장되고, 설정 화면은 `BTC` 인 경우가 있다.
+    """
+    raw = (symbol or "").strip()
+    keys: list[str] = []
+
+    def add(value: str) -> None:
+        if value and value not in keys:
+            keys.append(value)
+
+    add(raw)
+    add(to_display_symbol(raw))
+    try:
+        add(to_ccxt_symbol(raw or to_display_symbol(raw)))
+    except ValueError:
+        pass
+    return keys
+
+
 def to_display_symbol(symbol: str) -> str:
     """UI/로그용 짧은 종목명 (TQQQ/USDT:USDT → TQQQ)"""
     s = (symbol or "").strip().upper()

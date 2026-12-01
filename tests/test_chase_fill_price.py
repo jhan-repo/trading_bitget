@@ -394,6 +394,13 @@ def test_close_logged_as_open_still_reduces_and_books_pnl() -> None:
         assert strat._basket.realized_pnl == pytest.approx(gross)
         assert strat._basket.realized_pnl != 0.0
         assert strat._basket.total_fee == pytest.approx(0.064116)
+        recorded = strat._order_mgr.rows[0]
+        assert recorded["trade_side"] == "close"
+        assert recorded["realized_pnl"] == pytest.approx(gross)
+        shown = shared.get_state().recent_orders[0]
+        assert shown["realized_pnl"] == pytest.approx(gross)
+        assert shared.get_state().today_realized_pnl == pytest.approx(gross)
+        assert shared.get_state().today_net_pnl == pytest.approx(gross - 0.064116)
         for task in list(strat._bg_tasks):
             task.cancel()
         if strat._bg_tasks:

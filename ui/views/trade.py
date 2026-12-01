@@ -522,6 +522,38 @@ def _fmt_px(v: float) -> str:
     return f"{v:,.4f}" if v else "-"
 
 
+def _close_net_pnl(row: object) -> float | None:
+    """청산 주문의 손익. 가격 손익에서 그 주문 수수료를 뺀다. 진입은 빈 값."""
+    import pandas as pd
+
+    getter = getattr(row, "get", None)
+    if getter is None:
+        return None
+    if str(getter("trade_side") or "") != "close":
+        return None
+    raw = getter("realized_pnl")
+    if raw is None or pd.isna(raw):
+        return None
+    try:
+        return float(raw) - float(getter("fee") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fill_price(row: object) -> float | None:
+    try:
+        avg = float(row.get("avg_price") or 0)  # type: ignore[attr-defined]
+    except (TypeError, ValueError):
+        avg = 0.0
+    if avg > 0:
+        return avg
+    try:
+        px = float(row.get("price") or 0)  # type: ignore[attr-defined]
+    except (TypeError, ValueError):
+        return None
+    return px if px > 0 else None
+
+
 def _format_order_time(ts: object) -> str:
     """주문 시각을 Asia/Seoul 기준 YYYY-MM-DD HH:mm 로 표시한다. created_at 은 Unix ms."""
     from datetime import datetime
@@ -959,9 +991,24 @@ def render_live():
             orders_df["주문시각"] = orders_df["created_at"].map(_format_order_time)
         else:
             orders_df["주문시각"] = ""
-        display_cols = ["주문시각", "order_id", "hold_side", "trade_side", "price", "qty", "status", "fee"]
+        orders_df["체결가"] = orders_df.apply(_fill_price, axis=1)
+        orders_df["손익"] = orders_df.apply(_close_net_pnl, axis=1)
+        display_cols = [
+            "주문시각", "order_id", "hold_side", "trade_side",
+            "체결가", "qty", "status", "fee", "손익",
+        ]
         cols_exist = [c for c in display_cols if c in orders_df.columns]
-        st.dataframe(orders_df[cols_exist], use_container_width=True, hide_index=True)
+        st.dataframe(
+            orders_df[cols_exist],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "체결가": st.column_config.NumberColumn(format="%.4f"),
+                "fee": st.column_config.NumberColumn("수수료", format="%.4f"),
+                "손익": st.column_config.NumberColumn(format="%+.4f"),
+            },
+        )
+        st.caption("손익은 청산(close) 주문만 표시합니다. 가격 차이에서 이 주문의 수수료를 뺀 값이고, 진입 수수료는 수수료 칸에 있습니다.")
     else:
         st.caption("최근 주문 없음")
 

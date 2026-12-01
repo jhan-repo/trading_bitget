@@ -68,6 +68,7 @@ async def _create_tables(conn: aiosqlite.Connection) -> None:
         status        TEXT    NOT NULL,
         fee           REAL    DEFAULT 0,
         fee_coin      TEXT,
+        realized_pnl  REAL,                 -- 청산 체결의 가격 손익. 진입은 NULL
         is_maker      INTEGER DEFAULT 0,
         paper_mode    INTEGER DEFAULT 0,
         basket_id     INTEGER,
@@ -124,7 +125,17 @@ async def _create_tables(conn: aiosqlite.Connection) -> None:
     CREATE INDEX IF NOT EXISTS idx_logs_ts ON app_logs(ts);
     CREATE INDEX IF NOT EXISTS idx_logs_level ON app_logs(level, ts);
     """)
+    await _ensure_order_columns(conn)
     await conn.commit()
+
+
+async def _ensure_order_columns(conn: aiosqlite.Connection) -> None:
+    """이미 만들어진 DB에도 청산 손익 칸을 붙인다."""
+    async with conn.execute("PRAGMA table_info(orders)") as cur:
+        rows = await cur.fetchall()
+    names = {str(r[1]) for r in rows}
+    if "realized_pnl" not in names:
+        await conn.execute("ALTER TABLE orders ADD COLUMN realized_pnl REAL")
 
 
 # ── OHLCV ────────────────────────────────────────────────────────────────────
@@ -198,15 +209,16 @@ async def insert_order(o: Dict[str, Any]) -> None:
             "INSERT OR IGNORE INTO orders "
             "(order_id,client_oid,symbol,side,hold_side,trade_side,"
             "order_type,tif,price,qty,avg_price,cum_exec_qty,status,"
-            "fee,fee_coin,is_maker,paper_mode,basket_id,created_at,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "fee,fee_coin,is_maker,paper_mode,basket_id,realized_pnl,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (o.get("order_id",""), o.get("client_oid"), o.get("symbol",""),
              o.get("side",""), o.get("hold_side",""), o.get("trade_side",""),
              o.get("order_type",""), o.get("tif"), o.get("price"),
              o.get("qty",0), o.get("avg_price"), o.get("cum_exec_qty",0),
              o.get("status",""), o.get("fee",0), o.get("fee_coin"),
              int(o.get("is_maker",0)), int(o.get("paper_mode",0)),
-             o.get("basket_id"), o.get("created_at",0), o.get("updated_at",0)),
+             o.get("basket_id"), o.get("realized_pnl"),
+             o.get("created_at",0), o.get("updated_at",0)),
         )
         await conn.commit()
 
