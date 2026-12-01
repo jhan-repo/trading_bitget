@@ -417,6 +417,8 @@ def test_stop_hit_logs_once_and_does_not_close_the_winning_long(env) -> None:
         cfg["grid"]["adverse_martingale"] = False
         cfg["grid"]["chase_adds"] = False
         cfg["grid"]["profit_trail"] = True
+        # 이 상승은 비중 이동 한 칸(기본 0.6%)을 넘는다. 스탑만 보려면 그 칸을 멀리 둔다.
+        cfg["grid"]["winner_add_interval"] = 0.5
         cfg["grid"]["trail_activate_pct"] = 0.003
         cfg["grid"]["trail_large_profit_pct"] = 0.01
         strat = GridMartingaleStrategy(cfg)

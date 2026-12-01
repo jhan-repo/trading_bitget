@@ -49,6 +49,7 @@ from strategies.strategy_01_grid_martingale.hedge_cycle import (
     adverse_allowed,
     chase_allowed,
     chase_price,
+    counter_side_on_adverse_fill,
     decide,
     investment_loss_pct,
     lock_label,
@@ -189,6 +190,8 @@ class GridMartingaleStrategy(BaseStrategy):
             "short": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
         }
         self._pending_kind = {"long": "", "short": ""}
+        # 첫 물타기 직후 반대 진입을 넣는 중. 그 체결이 다시 반대를 열지 않게 한다.
+        self._counter_busy: bool = False
         self._reset_trail_book()
 
         # 추세 판단 파라미터
@@ -1126,6 +1129,10 @@ class GridMartingaleStrategy(BaseStrategy):
             return
 
         hold_side, trade_side = self._sides_for_fill(order)
+        entries_before = self._entries(hold_side) if hold_side in ("long", "short") else 0
+        add_kind = ""
+        if hold_side in ("long", "short"):
+            add_kind = str(order.get("_add_kind") or self._pending_kind.get(hold_side) or "")
         is_maker = bool(order.get("is_maker", False))
         fee = float(order.get("fee", 0) or 0)
         qty = float(order.get("cum_exec_qty") or 0)
@@ -1210,6 +1217,57 @@ class GridMartingaleStrategy(BaseStrategy):
         # 포지션이 모두 정리됐다면 새 사이클 (수동 강제청산은 자동 재진입하지 않음)
         if trade_side == "close" and not self._suppress_auto_cycle:
             await self._maybe_start_new_cycle()
+        elif trade_side == "open" and hold_side in ("long", "short") and price > 0:
+            await self._maybe_open_counter(hold_side, entries_before, add_kind, price)
+
+    def _add_uses_base_interval(self, entry_no: int) -> bool:
+        """그 회차 추가 간격이 기본 간격인가. 확대가 붙은 칸은 아니다."""
+        if entry_no < 1 or self.base_interval <= 0:
+            return False
+        gap = abs(self._get_interval_pct(entry_no) - float(self.base_interval))
+        return gap <= max(1e-9, abs(float(self.base_interval)) * 1e-6)
+
+    async def _maybe_open_counter(
+        self, filled_side: str, entries_before: int, fill_kind: str, price: float,
+    ) -> None:
+        """첫 기본간격 물타기가 체결되면 반대 방향을 첫 진입 금액으로 연다.
+
+        이미 양쪽이 있거나, 일시정지·반대 방향 끄기·투자금 한도면 넣지 않는다.
+        """
+        if self._counter_busy or not self.is_active or not self._tracker or price <= 0:
+            return
+        other = "short" if filled_side == "long" else "long"
+        other_enabled = self.use_short if other == "short" else self.use_long
+        lot = self._get_lot(1, price)
+        extra = (lot * price / max(self.leverage, 1)) if lot > 0 else 0.0
+        side = counter_side_on_adverse_fill(
+            filled_side=filled_side,
+            entries_before=entries_before,
+            other_qty=self._qty(other),
+            paused=bool(shared.get_state().is_paused),
+            other_enabled=other_enabled,
+            fill_kind=fill_kind,
+            at_base_interval=self._add_uses_base_interval(entries_before + 1),
+            long_margin=self._est_margin("long", price),
+            short_margin=self._est_margin("short", price),
+            extra_margin=extra,
+            investment=float(self.investment or 0.0),
+        )
+        if not side:
+            return
+        self._counter_busy = True
+        try:
+            async_logger.info(
+                f"[{self.symbol}] 첫 물타기 체결 — 반대 {side} 를 첫 진입 금액으로 "
+                f"시장가 진입 lot={lot:g} ({self.first_entry_unit} {self.first_entry_usdt:g})",
+                "Strategy01",
+            )
+            order = await self._safe_open(side, lot, None, False)
+            if order is None:
+                return
+            await self._commit(order)
+        finally:
+            self._counter_busy = False
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -2107,11 +2165,16 @@ class GridMartingaleStrategy(BaseStrategy):
                     grid.disarm()
                 self._publish_grid_price(side, 0.0)
             return
+        both_open = self._qty("long") > 0 and self._qty("short") > 0
         for side in ("long", "short"):
             enabled, qty, avg, entries, grid = self._side_book(side)
             if not grid:
                 continue
-            if enabled and qty > 0 and avg > 0 and entries < self.max_entries:
+            # 양쪽이 열린 뒤에는 손실 쪽 물타기 가격을 두지 않는다.
+            if (
+                enabled and qty > 0 and avg > 0 and entries < self.max_entries
+                and not both_open
+            ):
                 level = grid.arm(avg, self._get_interval_pct(entries + 1))
             else:
                 grid.disarm()
@@ -2398,6 +2461,7 @@ class GridMartingaleStrategy(BaseStrategy):
     async def _cancel_resting(self, side: str) -> bool:
         """미체결 추가를 취소한다. 이미 체결됐으면 True (시장가를 또 내지 않는다)."""
         oid = self._pending.get(side) or ""
+        kind = str(self._pending_kind.get(side) or "")
         self._pending[side] = ""
         self._pending_kind[side] = ""
         self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
@@ -2413,6 +2477,8 @@ class GridMartingaleStrategy(BaseStrategy):
             async_logger.warning(f"[{self.symbol}] {side} 선주문 확인 실패: {exc}", "Strategy01")
             return False
         if is_terminal(order) and has_fill(order):
+            if kind and not order.get("_add_kind"):
+                order = {**order, "_add_kind": kind}
             await self._process_fill(order)
             return True
         return False

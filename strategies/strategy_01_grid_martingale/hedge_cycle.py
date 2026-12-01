@@ -1,9 +1,11 @@
 """
 양매매 비중 이동 — 순수 판단.
 
-가격이 한쪽으로 가면 양쪽을 청산하지 않는다.
-진 쪽 수량을 줄이고 이긴 쪽 수량을 늘려, 순수량(롱−숏)이
-이긴 쪽 부호가 되게 한다.
+한쪽만 있을 때 첫 물타기(기본 간격)가 체결되면 반대 방향을
+첫 진입 금액으로 연다. 양쪽이 열린 뒤에는 손실 쪽 물타기를 멈추고,
+수익 방향으로 한 칸씩 움직일 때마다 진 쪽을 줄이고 이긴 쪽을 늘려
+순수량(롱−숏)이 수익 방향이 되게 한다. 이미 넘어갔으면 진 쪽 잔량만
+줄이고, 수익 쪽 추가는 추격 추가가 맡는다.
 
 basket_sl 은 그 전환이 아직 안 됐을 때의 마지막 백스톱이다.
 (체결 지연, 갭, 이미 불린 진 쪽). 숫자 한도는 낮추지 않는다.
@@ -223,16 +225,83 @@ def price_winner(view: CycleView) -> str:
     return ""
 
 
+def profit_side(view: CycleView) -> str:
+    """양쪽이 열려 있고 실제로 이익인 쪽. 둘 다 손실이거나 한쪽뿐이면 빈 문자열.
+
+    이익이 같으면 롱을 본다. 숏이 더 크면 숏이다.
+    """
+    if view.long_qty <= _QTY_EPS or view.short_qty <= _QTY_EPS:
+        return ""
+    if view.long_net > 0 and view.long_net >= view.short_net:
+        return "long"
+    if view.short_net > 0 and view.short_net > view.long_net:
+        return "short"
+    return ""
+
+
+def first_base_adverse_fill(
+    filled_side: str,
+    entries_before: int,
+    fill_kind: str,
+    at_base_interval: bool,
+) -> bool:
+    """이번 체결이 그 방향의 첫 물타기이고, 간격이 기본 간격인가.
+
+    entries_before 는 이 체결을 반영하기 전의 진입 횟수다. 1 이면 첫 추가이다.
+    """
+    return (
+        fill_kind == "adverse"
+        and at_base_interval
+        and filled_side in ("long", "short")
+        and int(entries_before) == 1
+    )
+
+
+def counter_side_on_adverse_fill(
+    *,
+    filled_side: str,
+    entries_before: int,
+    other_qty: float,
+    paused: bool,
+    other_enabled: bool,
+    fill_kind: str,
+    at_base_interval: bool,
+    long_margin: float,
+    short_margin: float,
+    extra_margin: float,
+    investment: float,
+) -> str:
+    """첫 기본간격 물타기 체결 때 함께 열 반대 방향. 조건이 아니면 빈 문자열.
+
+    이미 반대 수량이 있거나, 일시정지·반대 방향 끄기·증거금 한도 초과면 열지 않는다.
+    investment 가 0 이하면 한도 검사가 없다 (다른 신규 진입과 같다).
+    extra_margin 은 첫 진입 금액으로 계산한 반대 포지션 증거금이다.
+    """
+    if not first_base_adverse_fill(filled_side, entries_before, fill_kind, at_base_interval):
+        return ""
+    if other_qty > _QTY_EPS or paused or not other_enabled:
+        return ""
+    if extra_margin <= 0:
+        return ""
+    if investment > 0 and (long_margin + short_margin + extra_margin) > investment + 1e-9:
+        return ""
+    return "short" if filled_side == "long" else "long"
+
+
 def shift_pair(view: CycleView) -> tuple[str, str, bool]:
     """(이긴 쪽, 진 쪽, 비중 이동 중).
 
-    이동이 시작되는 조건 (둘 중 하나, 틱 한 번이 아님):
+    양쪽이 열려 있고 한 쪽이 실제로 이익이면 그 쪽이 이긴 쪽이다.
+    아직 둘 다 손실이면 아래 확인을 쓴다.
     - 방향봉 스윙 이탈 후 confirm_bars 회복 실패 (stage=final)
     - 그 방향이 본전(수수료·펀딩) 밖으로 confirm_bars 개 마감
     trail_blocks_reverse 가 켜져 있으면 이동 자체를 하지 않는다.
     """
     if view.trail_blocks_reverse:
         return "", "", False
+    profit = profit_side(view)
+    if profit:
+        return profit, _other(profit), True
     bars = max(1, int(view.confirm_bars))
     long_under = view.long_qty > _QTY_EPS and view.under_long >= bars
     short_under = view.short_qty > _QTY_EPS and view.under_short >= bars
@@ -288,6 +357,9 @@ def chase_allowed(
 
 
 def _adverse_ok(view: CycleView, side: str, shift_active: bool) -> bool:
+    # 양쪽이 열린 뒤에는 손실 쪽 물타기를 하지 않는다. 비중은 scale·추격이 옮긴다.
+    if view.long_qty > _QTY_EPS and view.short_qty > _QTY_EPS:
+        return False
     if shift_active or not view.adverse_martingale or view.paused:
         return False
     if view.stage in ("warning", "confirmed", "final"):
