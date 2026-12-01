@@ -522,6 +522,24 @@ def _fmt_px(v: float) -> str:
     return f"{v:,.4f}" if v else "-"
 
 
+def _format_order_time(ts: object) -> str:
+    """주문 시각을 Asia/Seoul 기준 YYYY-MM-DD HH:mm 로 표시한다. created_at 은 Unix ms."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        value = float(ts or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    if value < 1e11:
+        value *= 1000.0
+    return datetime.fromtimestamp(
+        value / 1000.0, tz=ZoneInfo("Asia/Seoul"),
+    ).strftime("%Y-%m-%d %H:%M")
+
+
 def _dist_txt(level: float, ref: float) -> str:
     if level <= 0 or ref <= 0:
         return "-"
@@ -911,7 +929,11 @@ def render_live():
         st.subheader("최근 주문")
         import pandas as pd
         orders_df = pd.DataFrame(s.recent_orders[:10])
-        display_cols = ["order_id", "hold_side", "trade_side", "price", "qty", "status", "fee"]
+        if "created_at" in orders_df.columns:
+            orders_df["주문시각"] = orders_df["created_at"].map(_format_order_time)
+        else:
+            orders_df["주문시각"] = ""
+        display_cols = ["주문시각", "order_id", "hold_side", "trade_side", "price", "qty", "status", "fee"]
         cols_exist = [c for c in display_cols if c in orders_df.columns]
         st.dataframe(orders_df[cols_exist], use_container_width=True, hide_index=True)
     else:
