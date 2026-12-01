@@ -86,6 +86,9 @@ class SharedState:
     short_next_entry: int = 0
     long_next_interval: float = 0.0
     short_next_interval: float = 0.0
+    counter_side: str = ""          # 다음 손실 추가가 체결되면 열 반대 방향
+    counter_price: float = 0.0      # 그 손실 추가 가격. 반대는 시장가
+    counter_qty: float = 0.0
     grid_expand_on: bool = False
     expand_start_n: int = 6
     expand_ratio_live: float = 1.1

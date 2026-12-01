@@ -1,8 +1,7 @@
 """2026-11-30 21:50 KST 데모 바스켓 #19.
 
 진입 직후 같은 5분봉(종가=체결가)을 본전 이탈로 세지 않는다.
-본전 아래 종가가 confirm_bars 만큼 모여도, 진 쪽 본전에서 한 칸(간격/레버리지)
-더 밀리기 전에는 롱을 줄이거나 숏을 열지 않는다.
+한쪽만 있을 때 본전 아래 종가가 confirm_bars 만큼 모여도 반대 방향은 열지 않는다.
 숏·롱 추격 지정가는 호가를 가로지르면 걸지 않고, 레벨을 통과하면 시장가 한 번이다.
 """
 from __future__ import annotations
@@ -76,7 +75,7 @@ def _booked_long() -> GridMartingaleStrategy:
 
 
 def test_entry_bar_is_not_counted_and_scale_waits_one_interval() -> None:
-    """21:44:10 체결 봉은 제외. 본전 아래 3봉이어도 한 칸 더 내리기 전에는 숏이 없다."""
+    """21:44:10 체결 봉은 제외. 비중 이동 가격은 본전에서 한 칸 더 가야 닿는다."""
     strat = _booked_long()
     opened = 1_764_512_649_000  # 21:44:09 KST 근처
     strat._opened_ms["long"] = opened
@@ -107,8 +106,8 @@ def test_entry_bar_is_not_counted_and_scale_waits_one_interval() -> None:
     assert strat._scale_price_hit(strat._scale_level - 1) is True
 
 
-def test_three_closes_under_break_do_not_open_short_until_one_interval(env) -> None:
-    """엔진이 21:50 순서를 다시 밟아도, 한 칸 더 밀리기 전에는 롱 축소·숏 진입이 없다."""
+def test_three_closes_under_break_do_not_open_the_other_side(env) -> None:
+    """한쪽만 있으면 본전 아래 3봉으로 숏을 열거나 롱을 줄이지 않는다."""
 
     async def scenario() -> None:
         await db.init(str(env / "scale.db"))
@@ -162,18 +161,23 @@ def test_three_closes_under_break_do_not_open_short_until_one_interval(env) -> N
             assert strat._under_bars["long"] == 3
             assert strat._tracker.short_qty == 0
             assert strat._tracker.long_qty == pytest.approx(long_qty)
-            assert strat._scale_price_hit(BAR_59380) is False
-            level = strat._scale_level
-            assert level > 0 and level < BAR_59380
+            assert strat._scale_level == 0.0
+            shown = shared.get_state()
+            assert shown.winner_side == ""
+            assert shown.hedge_phase != "scale"
+            assert shown.scale_price == 0.0
+            assert shown.short_qty == 0
 
-            rest.price = level
-            shared.update_state(bid_price=level - 0.1, ask_price=level + 0.1, last_price=level)
-            await strat.on_ticker(level, entry_open + 4 * dur)
+            # 예전에는 본전에서 한 칸 더 내리면 숏을 열었다. 그 가격까지 가도 열지 않는다.
+            deeper = BAR_59380 - 50.0
+            rest.price = deeper
+            shared.update_state(bid_price=deeper - 0.1, ask_price=deeper + 0.1, last_price=deeper)
+            await strat.on_ticker(deeper, entry_open + 4 * dur)
             await _drain(strat)
-            assert strat._tracker.short_qty > 0
-            assert strat._tracker.long_qty < long_qty
+            assert strat._tracker.short_qty == 0
+            assert strat._tracker.long_qty == pytest.approx(long_qty)
             shorts = [c for c in rest.calls if c["hold"] == "short" and c["trade"] == "open"]
-            assert len(shorts) == 1 and shorts[0]["type"] == "market"
+            assert shorts == []
         finally:
             strat.is_active = False
             task.cancel()

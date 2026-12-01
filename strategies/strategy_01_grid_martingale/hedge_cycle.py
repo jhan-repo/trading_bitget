@@ -291,6 +291,7 @@ def counter_side_on_adverse_fill(
 def shift_pair(view: CycleView) -> tuple[str, str, bool]:
     """(이긴 쪽, 진 쪽, 비중 이동 중).
 
+    한쪽만 있으면 비중을 옮기지 않는다. 반대 방향은 첫 손실 추가 체결이 연다.
     양쪽이 열려 있고 한 쪽이 실제로 이익이면 그 쪽이 이긴 쪽이다.
     아직 둘 다 손실이면 아래 확인을 쓴다.
     - 방향봉 스윙 이탈 후 confirm_bars 회복 실패 (stage=final)
@@ -298,6 +299,8 @@ def shift_pair(view: CycleView) -> tuple[str, str, bool]:
     trail_blocks_reverse 가 켜져 있으면 이동 자체를 하지 않는다.
     """
     if view.trail_blocks_reverse:
+        return "", "", False
+    if view.long_qty <= _QTY_EPS or view.short_qty <= _QTY_EPS:
         return "", "", False
     profit = profit_side(view)
     if profit:

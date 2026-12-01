@@ -574,17 +574,43 @@ def _render_grid_status(s, entry: dict) -> None:
 
     def _row(side: str, avg: float, last: float, level: float, entry_no: int, iv: float,
              rest_px: float, rest_qty: float, rest_st: str) -> None:
+        label = "롱" if side == "long" else "숏"
+        other = "short" if side == "long" else "long"
+        other_label = "숏" if other == "short" else "롱"
+        counter_side = str(getattr(s, "counter_side", "") or "")
+        counter_px = float(getattr(s, "counter_price", 0) or 0)
+        counter_qty = float(getattr(s, "counter_qty", 0) or 0)
+        if counter_side == side and counter_px > 0 and level <= 0:
+            st.markdown(
+                f"**{label}** 다음 추가 1회차 · {other_label} 손실 추가와 함께 반대 첫 진입"
+            )
+            st.caption(
+                f"다음 진입 가격 {_fmt_px(counter_px)} · "
+                f"{other_label} 물타기가 체결되면 첫 진입 금액으로 시장가 · "
+                f"수량 {counter_qty:g} · 선주문 없음"
+            )
+            return
         use_iv = iv or base
         expands = expand_applies(
             entry_no,
             bool(getattr(s, "grid_expand_on", strat["expand_interval"])),
             int(getattr(s, "expand_start_n", strat["expand_start"]) or 6),
         )
-        label = "롱" if side == "long" else "숏"
+        paired = ""
+        if counter_side == other and counter_px > 0 and level > 0:
+            paired = f" · 체결되면 {other_label} 첫 진입도 시장가"
+        held_back = (
+            str(getattr(s, "hedge_phase", "") or "") == "scale"
+            and str(getattr(s, "loser_side", "") or "") == side
+            and level > 0
+        )
+        if held_back:
+            paired = " · 비중 이동 중이라 이 손실 추가는 걸지 않음"
         st.markdown(
             f"**{label}** 다음 추가 {entry_no or '-'}회차"
             f"{' · 간격 확대' if expands else ' · 기본 간격'} "
             f"(이 회차 계좌 {use_iv * 100:.2f}% = 가격 {price_pct(use_iv, lev) * 100:.3f}%)"
+            f"{paired}"
         )
         st.caption(
             f"다음 진입 가격 {_fmt_px(level)} · 평균 대비 {_dist_txt(level, avg)} · "

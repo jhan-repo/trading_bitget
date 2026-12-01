@@ -373,7 +373,10 @@ class GridMartingaleStrategy(BaseStrategy):
         for grid in (self._long_grid, self._short_grid):
             if grid:
                 grid.disarm()
-        shared.update_state(long_grid_price=0.0, short_grid_price=0.0)
+        shared.update_state(
+            long_grid_price=0.0, short_grid_price=0.0,
+            counter_side="", counter_price=0.0, counter_qty=0.0,
+        )
         shared.update_state(is_running=False)
         async_logger.info(f"[{self.symbol}] 전략 중지 (열린 포지션은 그대로 유지됩니다)", "Strategy01")
 
@@ -442,6 +445,7 @@ class GridMartingaleStrategy(BaseStrategy):
                 awaiting_entry=True, initial_direction="",
                 cycle_status_ko=self._cycle_status_text(),
                 long_grid_price=0.0, short_grid_price=0.0,
+                counter_side="", counter_price=0.0, counter_qty=0.0,
             )
             if reason == "start":
                 async_logger.info(
@@ -2181,6 +2185,44 @@ class GridMartingaleStrategy(BaseStrategy):
                 level = 0.0
             self._publish_grid_price(side, level)
 
+    def _planned_counter(self, price: float, view: CycleView, shift: bool) -> tuple[str, float, float]:
+        """한쪽만 있을 때, 다음 첫 손실 추가가 체결되면 열 반대 방향.
+
+        가격은 그 손실 추가 가격이다. 반대는 지정가로 미리 두지 않고 체결 뒤 시장가다.
+        """
+        long_open = self._qty("long") > 0
+        short_open = self._qty("short") > 0
+        if long_open == short_open:
+            return "", 0.0, 0.0
+        held = "long" if long_open else "short"
+        other = "short" if held == "long" else "long"
+        if not adverse_allowed(view, held, shift):
+            return "", 0.0, 0.0
+        grid = self._long_grid if held == "long" else self._short_grid
+        level = float(grid.level if grid else 0.0)
+        if level <= 0:
+            return "", 0.0, 0.0
+        entries = self._entries(held)
+        lot = self._get_lot(1, price if price > 0 else level)
+        px = price if price > 0 else level
+        extra = (lot * px / max(self.leverage, 1)) if lot > 0 and px > 0 else 0.0
+        side = counter_side_on_adverse_fill(
+            filled_side=held,
+            entries_before=entries,
+            other_qty=self._qty(other),
+            paused=bool(view.paused),
+            other_enabled=self.use_short if other == "short" else self.use_long,
+            fill_kind="adverse",
+            at_base_interval=self._add_uses_base_interval(entries + 1),
+            long_margin=self._est_margin("long", price),
+            short_margin=self._est_margin("short", price),
+            extra_margin=extra,
+            investment=float(self.investment or 0.0),
+        )
+        if not side:
+            return "", 0.0, 0.0
+        return side, level, lot
+
     def _chase_level(self, side: str) -> float:
         anchor = self._chase_anchor.get(side, 0.0)
         if anchor <= 0:
@@ -2531,6 +2573,9 @@ class GridMartingaleStrategy(BaseStrategy):
     def _publish_cycle(self, price: float, combined: float, decision: Decision) -> None:
         dist = price_distance(self.base_interval, self.leverage)
         loss_pct = investment_loss_pct(combined, self.investment)
+        counter_side, counter_price, counter_qty = self._planned_counter(
+            price, self._view(price, combined, False), decision.shift_active,
+        )
         long_r = self._resting["long"]
         short_r = self._resting["short"]
         shared.update_state(
@@ -2566,6 +2611,9 @@ class GridMartingaleStrategy(BaseStrategy):
             short_next_entry=self._entries("short") + 1 if self._qty("short") > 0 else 0,
             long_next_interval=self._get_interval_pct(self._entries("long") + 1) if self._qty("long") > 0 else self.base_interval,
             short_next_interval=self._get_interval_pct(self._entries("short") + 1) if self._qty("short") > 0 else self.base_interval,
+            counter_side=counter_side,
+            counter_price=counter_price,
+            counter_qty=counter_qty,
             grid_expand_on=bool(self.expand_interval),
             expand_start_n=int(self.expand_start),
             expand_ratio_live=float(self.expand_ratio),
@@ -2848,6 +2896,7 @@ class GridMartingaleStrategy(BaseStrategy):
                     awaiting_entry=True, initial_direction="",
                     cycle_status_ko=self._cycle_status_text(),
                     next_action="wait", next_action_ko="대기", hedge_phase="flat",
+                    counter_side="", counter_price=0.0, counter_qty=0.0,
                 )
         except Exception as exc:
             async_logger.error(f"바스켓 청산 오류: {exc}", "Strategy01")

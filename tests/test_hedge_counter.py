@@ -14,6 +14,7 @@ from strategies.strategy_01_grid_martingale.hedge_cycle import (
     decide,
     first_base_adverse_fill,
     profit_side,
+    shift_pair,
 )
 from tests.test_scale_entry_bar import _drain
 from tests.test_strategy_live_flow import FakeRest, _config, _wait_for, reset_shared
@@ -63,6 +64,38 @@ def test_counter_respects_the_margin_limit() -> None:
     assert _counter(extra_margin=0.0) == ""
     # 투자금이 없으면 한도 검사 없이 연다 (다른 신규 진입과 같다).
     assert _counter(investment=0.0, long_margin=10_000.0, extra_margin=10.0) == "short"
+
+
+def test_solo_under_bars_do_not_open_the_other_side() -> None:
+    solo = CycleView(
+        long_qty=0.0016, short_qty=0.0,
+        long_entries=1, under_long=5, confirm_bars=3,
+        long_net=-1.0, stage="final", trend="bullish",
+        adverse_martingale=True, max_entries=8,
+    )
+    winner, loser, active = shift_pair(solo)
+    assert (winner, loser, active) == ("", "", False)
+    assert adverse_allowed(solo, "long", active) is False
+    plain = CycleView(
+        long_qty=0.0016, short_qty=0.0,
+        long_entries=1, under_long=5, confirm_bars=3,
+        long_net=-1.0, adverse_martingale=True, max_entries=8,
+    )
+    assert shift_pair(plain) == ("", "", False)
+    assert adverse_allowed(plain, "long", False) is True
+
+
+def test_under_bars_still_shift_when_both_sides_are_open() -> None:
+    both = CycleView(
+        long_qty=0.002, short_qty=0.001,
+        long_entries=2, short_entries=1,
+        under_long=3, confirm_bars=3,
+        long_net=-2.0, short_net=-0.2,
+        max_entries=8,
+    )
+    winner, loser, active = shift_pair(both)
+    assert active is True
+    assert winner == "short" and loser == "long"
 
 
 def test_adverse_add_stops_once_both_sides_are_open() -> None:
@@ -186,6 +219,10 @@ def test_first_adverse_fill_opens_short_at_the_first_entry_size(env) -> None:
 
             await strat.on_ticker(avg, 1)
             await _drain(strat)
+            shown = shared.get_state()
+            assert shown.counter_side == "short"
+            assert shown.counter_price == pytest.approx(level)
+            assert shown.counter_qty == pytest.approx(strat._get_lot(1, avg))
             through = level - 1.0
             rest.price = through
             shared_px(through)
