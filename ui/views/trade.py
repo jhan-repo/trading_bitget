@@ -60,6 +60,7 @@ def _defaults() -> dict:
         "max_entries": int((cfg.get("grid") or {}).get("max_entries_per_side") or 8),
         "basket_tp": float((cfg.get("grid") or {}).get("basket_tp") or 0.05),
         "basket_sl": float((cfg.get("grid") or {}).get("basket_sl") or 0.15),
+        "trail_stop_pct": float((cfg.get("grid") or {}).get("trail_stop_pct") or 0.70),
         "confirm_bars": int((cfg.get("trend") or {}).get("confirm_bars") or 3),
         "partial_close_ratio": float((cfg.get("trend") or {}).get("partial_close_ratio") or 0.5),
         "max_loss_pct": float((cfg.get("risk") or {}).get("max_loss_pct") or 0.30),
@@ -107,7 +108,7 @@ def _save_trading(symbol: str, instrument: str, leverage: int,
         trend = dict(cfg.get("trend") or {})
         risk = dict(cfg.get("risk") or {})
         for key in (
-            "base_interval", "winner_add_interval", "lot_multiplier",
+            "base_interval", "winner_add_interval", "lot_multiplier", "trail_stop_pct",
             "max_entries_per_side", "expand_interval", "expand_start", "expand_ratio",
             "basket_tp", "basket_sl", "first_entry_usdt", "first_entry_unit",
         ):
@@ -146,6 +147,7 @@ def _strategy_from_state() -> dict:
     return {
         "base_interval": base,
         "winner_add_interval": float(st.session_state.get("trade_winner_interval_pct") or 6.0) / 100.0,
+        "trail_stop_pct": float(st.session_state.get("trade_trail_stop_pct") or 70.0) / 100.0,
         "lot_multiplier": float(st.session_state.get("trade_lot_mult") or 1.2),
         "max_entries_per_side": int(st.session_state.get("trade_max_entries") or 8),
         "expand_interval": bool(st.session_state.get("trade_expand_on", True)),
@@ -387,6 +389,25 @@ st.caption(
     f"{float(_reentry_points):g}포인트(USDT) 이상 오르면 롱, 내리면 숏. "
     "5분봉을 비롯한 봉의 시작 시가와는 무관합니다. 범위 안이면 진입하지 않습니다. "
     "방금 닫힌 포지션과 같은 방향도 이 규칙이 그렇게 말하면 허용합니다."
+)
+
+if "trade_trail_stop_pct" not in st.session_state:
+    st.session_state["trade_trail_stop_pct"] = float(_D["trail_stop_pct"] or 0.70) * 100.0
+st.number_input(
+    "트레일링 스탑 (%)",
+    min_value=1.0,
+    max_value=99.0,
+    step=1.0,
+    key="trade_trail_stop_pct",
+    help="롱은 진입 뒤 고점에서 내려올 때, 그 고점과 평균가 사이 상승분을 고점부터 되돌린 거리로 계산합니다. "
+         "70이면 상승분의 70%를 잠급니다. 평균 60000, 고점 62000이면 스탑은 61400입니다. "
+         "고점 62000에서 600포인트(상승분 2000의 30%)를 내주면 청산합니다. "
+         "고점이 올라가면 스탑만 따라 올라가고 내려가진 않습니다. 숏은 저점에서 반대로 계산합니다.",
+)
+st.caption(
+    "트레일링 스탑은 고점(숏은 저점)에서 계산합니다. "
+    f"지금 {float(st.session_state.get('trade_trail_stop_pct') or 70):.0f}%는 "
+    "그 극값에서 평균가까지 움직임의 이 비율을 잠그고, 나머지는 되밀리면 청산합니다."
 )
 
 st.subheader("추가 진입 간격 (그리드 간격)")

@@ -26,8 +26,9 @@ grid:
   adverse_martingale: true
   trail_blocks_reverse: false
   stop_reverse_on_trend: true
-  trail_keep_large: 0.75
-  trail_keep_small: 0.6667
+  trail_stop_pct: 0.70
+  trail_keep_large: 0.70
+  trail_keep_small: 0.70
   trail_large_profit_pct: 0.01
   trail_activate_pct: 0.003
   avg_exit_profit_pct: 0.01

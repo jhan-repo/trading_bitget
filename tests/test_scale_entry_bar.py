@@ -492,6 +492,7 @@ def test_stop_reached_line_is_once_per_stop() -> None:
     strat.profit_trail = True
     strat.trail_activate_pct = 0.003
     strat.trail_large_profit_pct = 0.01
+    strat.trail_stop_pct = 0.75
     strat.trail_keep_small = 2.0 / 3.0
     strat.trail_keep_large = 0.75
     strat.avg_exit_profit_pct = 0.0

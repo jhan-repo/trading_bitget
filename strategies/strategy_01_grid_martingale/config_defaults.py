@@ -23,9 +23,11 @@ CFD_DEFAULTS: Dict[str, Any] = {
     "stop_reverse_on_trend": True,
     "basket_sl": 0.15,
     "profit_trail": True,
-    "trail_keep_large": 0.75,
-    "trail_keep_small": 2.0 / 3.0,
+    "trail_keep_large": 0.70,
+    "trail_keep_small": 0.70,
     "trail_large_profit_pct": 0.01,
+    # 매매 페이지의 트레일링 스탑. 고점(저점)에서 평균가까지 움직임의 이 비율을 잠근다.
+    "trail_stop_pct": 0.70,
     "trail_activate_pct": 0.003,
     # 평균가 대비 청산. 0.01 = 1%. 0 이면 끄고 따라가는 스탑만 쓴다.
     "avg_exit_profit_pct": 0.01,
@@ -53,9 +55,11 @@ FUTURES_DEFAULTS: Dict[str, Any] = {
     "stop_reverse_on_trend": True,
     "basket_sl": 0.15,
     "profit_trail": True,
-    "trail_keep_large": 0.75,
-    "trail_keep_small": 2.0 / 3.0,
+    "trail_keep_large": 0.70,
+    "trail_keep_small": 0.70,
     "trail_large_profit_pct": 0.01,
+    # 매매 페이지의 트레일링 스탑. 고점(저점)에서 평균가까지 움직임의 이 비율을 잠근다.
+    "trail_stop_pct": 0.70,
     "trail_activate_pct": 0.003,
     "avg_exit_profit_pct": 0.01,
     "taker_fee_rate": 0.0006,

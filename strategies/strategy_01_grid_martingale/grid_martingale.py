@@ -150,6 +150,10 @@ class GridMartingaleStrategy(BaseStrategy):
         self.trail_large_profit_pct: float = float(
             g.get("trail_large_profit_pct", defaults["trail_large_profit_pct"])
         )
+        # 트레일링 스탑 하나. 롱은 고점에서 평균가 쪽으로 되밀린 비율, 숏은 저점에서.
+        self.trail_stop_pct: float = float(
+            g.get("trail_stop_pct", defaults.get("trail_stop_pct", 0.70)) or 0.70
+        )
         self.trail_activate_pct: float = float(
             g.get("trail_activate_pct", defaults["trail_activate_pct"])
         )
@@ -1477,10 +1481,14 @@ class GridMartingaleStrategy(BaseStrategy):
         if not trail_armed(move_pct, self.trail_activate_pct, stored) and not cleared:
             self._trail_hit[side] = False
             return
-        ratio = lock_ratio_for_move(
-            move_pct, self.trail_large_profit_pct,
-            self.trail_keep_large, self.trail_keep_small,
-        )
+        # 매매 페이지 값 하나. 롱 60000·고점 62000·70% → 고점에서 상승분 30%를 내준 61400.
+        if self.trail_stop_pct > 0:
+            ratio = self.trail_stop_pct
+        else:
+            ratio = lock_ratio_for_move(
+                move_pct, self.trail_large_profit_pct,
+                self.trail_keep_large, self.trail_keep_small,
+            )
         stop, hit = ratchet_stop(side, avg, peak, price, stored, ratio, floor)
         if side == "long":
             self._long_stop = stop
@@ -2767,6 +2775,8 @@ class GridMartingaleStrategy(BaseStrategy):
                 fields["cycle_status_ko"] = text
                 fields["next_action_ko"] = text
             shared.update_state(**fields)
+        if "trail_stop_pct" in knobs:
+            self.trail_stop_pct = knobs["trail_stop_pct"]
         if "trail_keep_small" in knobs:
             self.trail_keep_small = knobs["trail_keep_small"]
         if "trail_keep_large" in knobs:

@@ -34,6 +34,17 @@ def test_avg_exit_is_one_percent_beyond_the_average() -> None:
     assert not price_reached_avg_exit("short", avg, short_exit)
 
 
+def test_seventy_percent_trail_is_measured_back_from_the_high() -> None:
+    """롱 60000, 고점 62000, 70% → 고점에서 상승분 30%를 내준 61400."""
+    stop, hit = ratchet_stop("long", 60000.0, 62000.0, 61600.0, 0.0, 0.70, 0.0)
+    assert stop == pytest.approx(61400.0)
+    assert hit is False
+    # 고점에서 600포인트 내려와 스탑에 닿으면 청산이다.
+    held, closed = ratchet_stop("long", 60000.0, 62000.0, 61400.0, stop, 0.70, 0.0)
+    assert held == pytest.approx(61400.0)
+    assert closed is True
+
+
 def test_long_even_break_sits_above_average_after_fees() -> None:
     price = even_break_price("long", 100.0, 1.0, open_fee=0.02, funding_cost=0.05, close_fee_rate=0.0006)
     assert price > 100.0

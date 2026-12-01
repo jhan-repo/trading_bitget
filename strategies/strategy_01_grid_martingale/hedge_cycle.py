@@ -622,6 +622,7 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _i("confirm_bars", 1, 20)
     _i("exposure_drop_count", 1, 20)
     _i("swing_lookback", 2, 50)
+    _f("trail_stop_pct", 0.01, 0.99)
     _f("trail_keep_small", 0.01, 0.99)
     _f("trail_keep_large", 0.01, 0.99)
     _f("trail_large_profit_pct", 0.0, 1.0)

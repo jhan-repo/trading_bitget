@@ -304,37 +304,24 @@ with tab3:
     stop_reverse = st.checkbox("추세 감지 시 역방향 중단",
                                 value=bool(g.get("stop_reverse_on_trend", False)))
 
-    st.markdown("**따라가는 스탑**")
+    st.markdown("**트레일링 스탑**")
     st.caption(
-        "수익이 난 방향으로 고점(저점)이 움직이면 스탑도 그 비율만큼 따라 올라갑니다. "
-        "스탑은 불리한 쪽으로는 내려가지 않고, 가격이 스탑에 닿으면 그 방향을 청산합니다. "
-        "예: 롱 60000, 고점 62000, 잠금 75% → 스탑 61500. "
-        "수수료와 펀딩을 넣은 본전을 한 번이라도 넘기면, 스탑은 본전 또는 그보다 이익인 잠금가에 둡니다. "
-        "잠금이 더 이익이면 본전으로 느슨하게 내리지 않습니다. "
-        "같은 가격을 Bitget 포지션 스탑(그 방향만, reduce-only)으로도 걸어 엔진이 멈추거나 틱을 놓쳐도 손실로 되돌아가지 않게 합니다."
+        "롱은 진입 뒤 고점에서 저점으로 내려올 때, 그 고점과 평균가 사이 상승분을 고점부터 계산합니다. "
+        "70%면 상승분의 70%를 잠급니다. 평균 60000, 고점 62000이면 스탑은 61400이고, "
+        "고점에서 600포인트(상승분의 30%)를 내주면 청산합니다. "
+        "고점이 더 오르면 스탑만 따라 올라가고 내려가진 않습니다. 숏은 저점에서 반대로 계산합니다. "
+        "같은 가격을 Bitget 포지션 스탑(그 방향만, reduce-only)으로도 겁니다. "
+        "매매 페이지의 트레일링 스탑과 같은 값입니다."
     )
     profit_trail = st.checkbox(
-        "따라가는 스탑 사용",
+        "트레일링 스탑 사용",
         value=bool(g.get("profit_trail", True)),
     )
-    t1, t2, t3 = st.columns(3)
-    trail_keep_large = t1.number_input(
-        "큰 수익일 때 잠그는 비율 (%)",
-        value=float(g.get("trail_keep_large", 0.75)) * 100,
+    trail_stop_pct = st.number_input(
+        "트레일링 스탑 (%)",
+        value=float(g.get("trail_stop_pct", 0.70)) * 100,
         step=1.0, min_value=1.0, max_value=99.0,
-        help="75면 상승분의 3/4를 지킵니다. 60000→62000이면 스탑 61500.",
-    ) / 100
-    trail_keep_small = t2.number_input(
-        "작은 수익일 때 잠그는 비율 (%)",
-        value=float(g.get("trail_keep_small", 2.0 / 3.0)) * 100,
-        step=1.0, min_value=1.0, max_value=99.0,
-        help="상승폭이 아래 기준보다 작을 때 씁니다. 66.67은 상승분의 2/3.",
-    ) / 100
-    trail_large_pct = t3.number_input(
-        "큰 수익 기준 (평균가 대비 %)",
-        value=float(g.get("trail_large_profit_pct", 0.01)) * 100,
-        step=0.1, min_value=0.0,
-        help="고점이 평균가보다 이 비율 이상 유리하면 큰 수익 잠금 비율을 씁니다. 0이면 항상 큰 수익 비율.",
+        help="70이면 고점에서 상승분의 30%를 되돌릴 때 청산합니다. 60000, 고점 62000 → 61400.",
     ) / 100
     trail_activate_pct = st.number_input(
         "스탑 가동 최소 수익 (평균가 대비 %)",
@@ -366,9 +353,9 @@ with tab3:
             "expand_ratio": expand_ratio, "use_long": use_long,
             "use_short": use_short, "stop_reverse_on_trend": stop_reverse,
             "profit_trail": profit_trail,
-            "trail_keep_large": trail_keep_large,
-            "trail_keep_small": trail_keep_small,
-            "trail_large_profit_pct": trail_large_pct,
+            "trail_stop_pct": trail_stop_pct,
+            "trail_keep_large": trail_stop_pct,
+            "trail_keep_small": trail_stop_pct,
             "trail_activate_pct": trail_activate_pct,
             "avg_exit_profit_pct": avg_exit_profit_pct,
         }
