@@ -494,6 +494,7 @@ def test_stop_reached_line_is_once_per_stop() -> None:
     strat.trail_large_profit_pct = 0.01
     strat.trail_keep_small = 2.0 / 3.0
     strat.trail_keep_large = 0.75
+    strat.avg_exit_profit_pct = 0.0
     strat._tracker.long_qty = 0.01  # type: ignore[union-attr]
     strat._tracker.long_avg_price = 60000.0  # type: ignore[union-attr]
     strat._long_peak = 62000.0
@@ -513,6 +514,29 @@ def test_stop_reached_line_is_once_per_stop() -> None:
     hits = [m for m in messages if "스탑 도달" in m]
     assert len(hits) == 1
     assert strat._long_stop == pytest.approx(61500.0)
+
+
+def test_fee_breakeven_does_not_arm_a_stop_before_the_one_percent_exit() -> None:
+    """수수료 본전만 넘긴 가격에는 스탑을 걸지 않는다. 청산선은 평균 +1%다."""
+    strat = _booked_long()
+    strat.avg_exit_profit_pct = 0.01
+    strat.profit_trail = True
+    strat.trail_activate_pct = 0.003
+    strat.trail_keep_small = 0.65
+    strat._order_mgr = object()  # type: ignore[assignment]
+    strat._tracker.long_qty = 0.0089  # type: ignore[union-attr]
+    strat._tracker.long_avg_price = 60706.25  # type: ignore[union-attr]
+    strat._long_open_fee = 0.18
+
+    async def run() -> None:
+        await strat._advance_side_stop("long", 60990.0)
+
+    asyncio.run(run())
+    exit_px = strat._avg_exit_of("long")
+    assert exit_px == pytest.approx(60706.25 * 1.01)
+    assert 60990.0 < exit_px
+    assert strat._long_stop == 0.0
+    assert strat._even_break_of("long") < exit_px
 
 
 async def _drain(strat: GridMartingaleStrategy) -> None:

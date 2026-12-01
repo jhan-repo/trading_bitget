@@ -57,6 +57,8 @@ class SharedState:
     # ── 전략 표시 (엔진이 틱마다 갱신) ─────────
     long_even_break: float = 0.0
     short_even_break: float = 0.0
+    long_avg_exit: float = 0.0       # 평균가 + 설정 비율. 이 가격에 닿으면 롱 청산
+    short_avg_exit: float = 0.0
     long_trail_stop: float = 0.0
     short_trail_stop: float = 0.0
     long_lock_ratio: float = 0.0

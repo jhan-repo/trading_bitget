@@ -27,6 +27,7 @@
 | `trading.initial_direction` | `long` | 첫 진입 방향 `long` / `short` |
 | ~~`trading.paper_mode`~~ | — | 폐지됨. 항상 실제 Bitget(실운영/데모)으로 주문 |
 | `grid.trail_activate_pct` | `0.003` | 따라가는 스탑 가동 최소 수익(평균가 대비). 0이면 즉시 가동 |
+| `grid.avg_exit_profit_pct` | `0.01` | 평균가 대비 청산. 1%면 롱은 평균×1.01, 숏은 평균×0.99에 닿으면 그 방향을 청산. 0이면 끄고 따라가는 스탑만 사용 |
 
 ## 주문 경로 설정
 

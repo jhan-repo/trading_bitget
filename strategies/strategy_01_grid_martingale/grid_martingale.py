@@ -32,10 +32,12 @@ from strategies.strategy_01_grid_martingale.reentry_move import (
     wait_text,
 )
 from strategies.strategy_01_grid_martingale.even_break import (
+    avg_exit_price,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
+    price_reached_avg_exit,
     ratchet_stop,
     trail_armed,
 )
@@ -150,6 +152,10 @@ class GridMartingaleStrategy(BaseStrategy):
         )
         self.trail_activate_pct: float = float(
             g.get("trail_activate_pct", defaults["trail_activate_pct"])
+        )
+        # 평균가 대비 청산 비율. 0.01 이면 롱은 평균×1.01, 숏은 평균×0.99 에 닿으면 청산.
+        self.avg_exit_profit_pct: float = float(
+            g.get("avg_exit_profit_pct", defaults["avg_exit_profit_pct"])
         )
         self.chase_adds: bool = bool(g.get("chase_adds", defaults["chase_adds"]))
         self.adverse_martingale: bool = bool(
@@ -1459,9 +1465,15 @@ class GridMartingaleStrategy(BaseStrategy):
         eb = even_break_price(
             side, avg, qty, open_fee, funding, self.taker_fee_rate,
         )
-        # 수수료를 못 넘는 등락에는 스탑을 걸지 않는다. 본전을 넘겼거나,
-        # 이미 걸린 스탑·가동 비율을 넘긴 뒤에는 본전 또는 더 이익인 잠금을 유지한다.
-        cleared = extreme_cleared_even_break(side, peak, eb)
+        # 평균+1% 청산이 켜져 있으면 그 가격이 스탑의 바닥이다.
+        # 수수료 본전(보통 0.1% 안쪽)만 넘긴 되돌림에는 미리 끊지 않는다.
+        # 그 가격에 닿은 청산은 _close_avg_exit 가 한다.
+        exit_px = avg_exit_price(side, avg, self.avg_exit_profit_pct)
+        if exit_px > 0 and price_reached_avg_exit(side, price, exit_px):
+            self._trail_hit[side] = False
+            return
+        floor = exit_px if exit_px > 0 else eb
+        cleared = extreme_cleared_even_break(side, peak, floor)
         if not trail_armed(move_pct, self.trail_activate_pct, stored) and not cleared:
             self._trail_hit[side] = False
             return
@@ -1469,7 +1481,7 @@ class GridMartingaleStrategy(BaseStrategy):
             move_pct, self.trail_large_profit_pct,
             self.trail_keep_large, self.trail_keep_small,
         )
-        stop, hit = ratchet_stop(side, avg, peak, price, stored, ratio, eb)
+        stop, hit = ratchet_stop(side, avg, peak, price, stored, ratio, floor)
         if side == "long":
             self._long_stop = stop
         else:
@@ -1481,7 +1493,8 @@ class GridMartingaleStrategy(BaseStrategy):
         if stop > 0 and abs(stop - stored) > max(avg * 1e-8, 1e-8):
             async_logger.info(
                 f"[{self.symbol}] {side} 스탑 {stop:.4f} "
-                f"(평균 {avg:.4f}, 고점 {peak:.4f}, 잠금 {ratio*100:.2f}%, 본전 {eb:.4f})",
+                f"(평균 {avg:.4f}, 고점 {peak:.4f}, 잠금 {ratio*100:.2f}%, "
+                f"바닥 {floor:.4f}, 수수료본전 {eb:.4f})",
                 "Strategy01",
             )
         if hit and self._trail_hit[side]:
@@ -1497,7 +1510,7 @@ class GridMartingaleStrategy(BaseStrategy):
         elif not self._trail_hit[side]:
             self._stop_logged[side] = 0.0
         # 엔진 스탑과 같은 가격을 거래소에 둔다. 틱의 주문 루프에서는 기다리지 않는다.
-        self._schedule_exchange_stop(side, stop, qty, avg, eb, price)
+        self._schedule_exchange_stop(side, stop, qty, avg, floor, price)
 
     def _schedule_exchange_stop(
         self,
@@ -1798,6 +1811,32 @@ class GridMartingaleStrategy(BaseStrategy):
                 or self._awaiting_entry or self._pending_reentry):
             return True
         return not self._tracker or self._tracker.is_flat
+
+    def _avg_exit_of(self, side: str) -> float:
+        return avg_exit_price(side, self._avg(side), self.avg_exit_profit_pct)
+
+    async def _close_avg_exit(self, price: float) -> bool:
+        """평균가에서 설정 비율만큼 이익인 가격에 닿으면 그 방향을 시장가로 청산한다.
+
+        자동진입만 있을 때도, 물타기로 평균이 바뀐 뒤에도 그 평균을 기준으로 한다.
+        롱은 그 가격 이상, 숏은 그 가격 이하로 되돌아오면 닫는다.
+        """
+        if self.avg_exit_profit_pct <= 0 or not self._tracker or self._closing_side:
+            return False
+        for side in ("long", "short"):
+            qty = self._qty(side)
+            avg = self._avg(side)
+            exit_px = self._avg_exit_of(side)
+            if qty <= 0 or not price_reached_avg_exit(side, price, exit_px):
+                continue
+            async_logger.info(
+                f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% 청산 "
+                f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f}",
+                "Strategy01",
+            )
+            await self._close_side(side, qty, price)
+            return True
+        return False
 
     async def _close_side(self, side: str, qty: float, price: float) -> None:
         """한 방향을 시장가로 청산한다 (거래소 체결값으로 정산)."""
@@ -2281,6 +2320,8 @@ class GridMartingaleStrategy(BaseStrategy):
         """스탑·익절·손절·비중 이동·추가 주문을 이 틱에서 처리한다. 봉 마감을 기다리지 않는다."""
         if not self._tracker or price <= 0 or self._cycling:
             return
+        if await self._close_avg_exit(price):
+            return
         combined = self._combined_pnl(unrealized, price)
         self._arm_grids(price)
         pre = self._view(price, combined, scale_hit=False)
@@ -2592,6 +2633,8 @@ class GridMartingaleStrategy(BaseStrategy):
         shared.update_state(
             long_even_break=self._even_break_of("long"),
             short_even_break=self._even_break_of("short"),
+            long_avg_exit=self._avg_exit_of("long"),
+            short_avg_exit=self._avg_exit_of("short"),
             long_trail_stop=self._long_stop,
             short_trail_stop=self._short_stop,
             long_lock_ratio=self._lock_ratio["long"],
@@ -2732,6 +2775,8 @@ class GridMartingaleStrategy(BaseStrategy):
             self.trail_large_profit_pct = knobs["trail_large_profit_pct"]
         if "trail_activate_pct" in knobs:
             self.trail_activate_pct = knobs["trail_activate_pct"]
+        if "avg_exit_profit_pct" in knobs:
+            self.avg_exit_profit_pct = knobs["avg_exit_profit_pct"]
         if "max_loss_pct" in knobs:
             if self._risk:
                 self._risk.max_loss_pct = knobs["max_loss_pct"]

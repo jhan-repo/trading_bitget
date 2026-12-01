@@ -30,6 +30,7 @@ grid:
   trail_keep_small: 0.6667
   trail_large_profit_pct: 0.01
   trail_activate_pct: 0.003
+  avg_exit_profit_pct: 0.01
   use_long: true
   use_short: true
 logging:

@@ -342,7 +342,16 @@ with tab3:
         step=0.05, min_value=0.0, format="%.3f",
         help="본전(수수료·펀딩 포함)을 넘기기 전에는 이 비율 이상 유리해져도 손실 쪽 스탑을 걸지 않습니다. "
              "본전을 넘긴 뒤에는 본전 스탑이 켜지고, 잠금 비율이 그보다 이익이면 그 가격을 씁니다. "
-             "0이어도 본전을 못 넘는 등락에는 청산하지 않습니다.",
+             "0이어도 본전을 못 넘는 등락에는 청산하지 않습니다. "
+             "평균가 청산이 켜져 있으면 그 가격에 닿기 전에는 이 스탑으로 끊지 않습니다.",
+    ) / 100
+    avg_exit_profit_pct = st.number_input(
+        "평균가 대비 청산 (%)",
+        value=float(g.get("avg_exit_profit_pct", 0.01)) * 100,
+        step=0.1, min_value=0.0, max_value=20.0, format="%.2f",
+        help="첫 진입과 추가 진입 모두, 그 방향의 평균가에서 이 비율만큼 이익인 가격에 닿으면 청산합니다. "
+             "롱은 평균보다 위, 숏은 평균보다 아래입니다. 1이면 평균의 1%입니다. "
+             "수수료만 반영한 본전(보통 0.1% 안쪽)보다 여유를 둔 값입니다. 0이면 이 청산은 끕니다.",
     ) / 100
 
     if st.button("그리드 파라미터 저장"):
@@ -361,6 +370,7 @@ with tab3:
             "trail_keep_small": trail_keep_small,
             "trail_large_profit_pct": trail_large_pct,
             "trail_activate_pct": trail_activate_pct,
+            "avg_exit_profit_pct": avg_exit_profit_pct,
         }
         cfg["grid"].pop("spread_stop_threshold", None)
         save_config(cfg)

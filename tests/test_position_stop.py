@@ -213,6 +213,7 @@ def _armed_config(rest: StopRest) -> Dict[str, Any]:
     cfg["grid"]["adverse_martingale"] = False
     cfg["grid"]["profit_trail"] = True
     cfg["grid"]["trail_activate_pct"] = 0.003
+    cfg["grid"]["avg_exit_profit_pct"] = 0.0
     cfg["grid"]["trail_keep_small"] = 0.65
     cfg["grid"]["trail_keep_large"] = 0.75
     cfg["grid"]["taker_fee_rate"] = 0.0006

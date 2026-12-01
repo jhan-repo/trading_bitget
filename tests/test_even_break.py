@@ -2,13 +2,36 @@
 import pytest
 
 from strategies.strategy_01_grid_martingale.even_break import (
+    avg_exit_price,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
+    price_reached_avg_exit,
     protects_even_break,
     ratchet_stop,
 )
+
+
+def test_avg_exit_is_one_percent_beyond_the_average() -> None:
+    """첫 진입·추가 진입 모두 그 평균에서 1% 이익이면 청산가다."""
+    avg = 60706.25
+    long_exit = avg_exit_price("long", avg, 0.01)
+    short_exit = avg_exit_price("short", avg, 0.01)
+    assert long_exit == pytest.approx(avg * 1.01)
+    assert short_exit == pytest.approx(avg * 0.99)
+    assert avg_exit_price("long", avg, 0.0) == 0.0
+
+    fee_be = even_break_price("long", avg, 0.0089, open_fee=0.18, funding_cost=0.0, close_fee_rate=0.0006)
+    assert fee_be < avg * 1.002
+    assert long_exit > fee_be
+    # 수수료 본전 아래·사이에서는 아직 아니다. 평균+1%에 되돌아오면 청산이다.
+    assert not price_reached_avg_exit("long", fee_be - 10, long_exit)
+    assert not price_reached_avg_exit("long", (avg + long_exit) / 2, long_exit)
+    assert price_reached_avg_exit("long", long_exit, long_exit)
+    assert price_reached_avg_exit("long", long_exit + 1, long_exit)
+    assert price_reached_avg_exit("short", short_exit, short_exit)
+    assert not price_reached_avg_exit("short", avg, short_exit)
 
 
 def test_long_even_break_sits_above_average_after_fees() -> None:

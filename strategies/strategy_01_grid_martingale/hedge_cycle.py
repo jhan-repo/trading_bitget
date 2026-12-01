@@ -626,6 +626,7 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _f("trail_keep_large", 0.01, 0.99)
     _f("trail_large_profit_pct", 0.0, 1.0)
     _f("trail_activate_pct", 0.0, 1.0)
+    _f("avg_exit_profit_pct", 0.0, 0.2)
     _f("max_loss_pct", 0.01, 1.0)
     _f("investment_usdt", 1.0, 1_000_000.0)
     _b("profit_trail")

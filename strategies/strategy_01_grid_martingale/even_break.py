@@ -9,6 +9,28 @@
 from __future__ import annotations
 
 
+def avg_exit_price(side: str, avg_price: float, profit_pct: float) -> float:
+    """평균가에서 profit_pct 만큼 이익인 청산가.
+
+    첫 자동진입이든 그 뒤 추가진입이든, 그 시점의 평균가를 쓴다.
+    롱은 평균보다 위, 숏은 평균보다 아래. 비율이 0 이하면 이 청산은 없다.
+    """
+    if side not in ("long", "short") or avg_price <= 0 or profit_pct <= 0:
+        return 0.0
+    if side == "long":
+        return avg_price * (1.0 + profit_pct)
+    return avg_price * (1.0 - profit_pct)
+
+
+def price_reached_avg_exit(side: str, price: float, exit_price: float) -> bool:
+    """현재가가 평균 청산가에 닿았거나 그 이익 쪽인지."""
+    if side not in ("long", "short") or price <= 0 or exit_price <= 0:
+        return False
+    if side == "long":
+        return price >= exit_price
+    return price <= exit_price
+
+
 def even_break_price(
     side: str,
     avg_price: float,

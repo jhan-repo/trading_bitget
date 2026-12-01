@@ -676,6 +676,8 @@ def _render_grid_status(s, entry: dict) -> None:
         f"순수량(롱−숏) {net:+.6f} · 더 큰 쪽 {bigger} · 이긴 쪽과 같음 {with_w} · "
         f"단계 {getattr(s, 'hedge_phase', '') or '-'} · "
         f"본전 롱 {_fmt_px(eb_l)} / 숏 {_fmt_px(eb_s)} · "
+        f"평균청산 롱 {_fmt_px(float(getattr(s, 'long_avg_exit', 0) or 0))} / "
+        f"숏 {_fmt_px(float(getattr(s, 'short_avg_exit', 0) or 0))} · "
         f"스탑 롱 {_fmt_px(float(getattr(s, 'long_trail_stop', 0) or 0))} "
         f"({getattr(s, 'lock_label_long', '') or '-'}) / "
         f"숏 {_fmt_px(float(getattr(s, 'short_trail_stop', 0) or 0))} "

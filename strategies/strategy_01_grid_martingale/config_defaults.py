@@ -27,6 +27,8 @@ CFD_DEFAULTS: Dict[str, Any] = {
     "trail_keep_small": 2.0 / 3.0,
     "trail_large_profit_pct": 0.01,
     "trail_activate_pct": 0.003,
+    # 평균가 대비 청산. 0.01 = 1%. 0 이면 끄고 따라가는 스탑만 쓴다.
+    "avg_exit_profit_pct": 0.01,
     "taker_fee_rate": 0.0006,
     "funding_interval_hours": 8,
     "chase_adds": True,
@@ -55,6 +57,7 @@ FUTURES_DEFAULTS: Dict[str, Any] = {
     "trail_keep_small": 2.0 / 3.0,
     "trail_large_profit_pct": 0.01,
     "trail_activate_pct": 0.003,
+    "avg_exit_profit_pct": 0.01,
     "taker_fee_rate": 0.0006,
     "funding_interval_hours": 8,
     "chase_adds": True,

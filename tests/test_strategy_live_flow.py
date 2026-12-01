@@ -147,7 +147,8 @@ def _config(rest: FakeRest) -> Dict[str, Any]:
             # 0.01 BTC × 가짜 현재가. 가격이 FAKE_PRICE 이면 기존 테스트의 수량 0.01 과 같다.
             "first_entry_usdt": 0.01 * FAKE_PRICE,
             "profit_trail": True,
-            "trail_activate_pct": 0.003, "basket_tp": 5.0, "basket_sl": 0.0,
+            "trail_activate_pct": 0.003, "avg_exit_profit_pct": 0.0,
+            "basket_tp": 5.0, "basket_sl": 0.0,
         },
         "risk": {"max_loss_pct": 0.9, "volatility_pause": False},
     }
