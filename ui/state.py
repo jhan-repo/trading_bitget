@@ -135,8 +135,8 @@ class SharedState:
     qty_step: float = 0.0               # 거래소 수량 최소 단위 (예: BTC 0.0001, 0=알 수 없음)
     min_order_qty: float = 0.0          # 거래소 최소 주문 수량 (대시보드 안내용, 0=알 수 없음)
     auto_reentry: bool = True           # 바스켓 전량 청산 후 자동 재진입. False 면 대기 상태로 멈춤
-    reentry_tf: str = "5m"              # 청산 후 재진입 기준 타임프레임. reentry_move.DEFAULT_REENTRY_TF
-    reentry_points: float = 250.0       # 시가 대비 포인트. reentry_move.DEFAULT_REENTRY_POINTS
+    reentry_tf: str = "5m"              # 과거 설정 호환. 재진입 방향은 이 분봉을 쓰지 않는다
+    reentry_points: float = 250.0       # 청산가 대비 포인트. reentry_move.DEFAULT_REENTRY_POINTS
 
     # ── 오늘 통계 ─────────────────────────────
     today_realized_pnl: float = 0.0

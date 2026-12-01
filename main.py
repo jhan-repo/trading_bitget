@@ -422,8 +422,8 @@ async def engine_main() -> None:
     if bind:
         bind(_subscribe_kline)
     logger.info(
-        "재진입 기준: %s 시가 대비 %s포인트 이상",
-        reentry_tf, f"{reentry_points:g}",
+        "재진입 기준: 청산가 대비 %s포인트 이상 (분봉 시가는 기준이 아님)",
+        f"{reentry_points:g}",
     )
 
     # 텔레그램 — 프로필(실운영/데모)마다 별도 설정.

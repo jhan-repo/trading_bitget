@@ -371,30 +371,22 @@ if "reentry_tf" not in st.session_state or st.session_state.get("reentry_tf") no
     )
 if "reentry_points_input" not in st.session_state:
     st.session_state["reentry_points_input"] = float(_D["reentry_points"] or DEFAULT_REENTRY_POINTS)
-_tf_col, _pts_col = st.columns(2)
-with _tf_col:
-    _reentry_tf = st.selectbox(
-        "재진입 기준 타임프레임",
-        list(REENTRY_TF_OPTIONS),
-        key="reentry_tf",
-        help="청산 후 자동 재진입은 이 타임프레임에서 지금 진행 중인 봉의 시가를 기준으로 합니다. "
-             "봉이 닫히기를 기다리지 않고, 몸통(시가-종가)은 보지 않습니다. "
-             "사이클 안의 추세 전환은 설정 페이지의 방향판단 TF를 그대로 씁니다.",
-    )
-with _pts_col:
-    _reentry_points = st.number_input(
-        "재진입 움직임 (포인트)",
-        min_value=1.0,
-        step=1.0,
-        key="reentry_points_input",
-        help="1포인트는 가격 1 USDT입니다. 기준 봉 시가보다 이 값 이상 높으면 롱, "
-             "낮으면 숏으로 들어갑니다. 그 안에서는 기다립니다. 기본 250포인트.",
-    )
-_sync_reentry_rule(str(_reentry_tf), float(_reentry_points))
+_reentry_tf = str(st.session_state.get("reentry_tf") or DEFAULT_REENTRY_TF)
+_reentry_points = st.number_input(
+    "재진입 움직임 (포인트)",
+    min_value=1.0,
+    step=1.0,
+    key="reentry_points_input",
+    help="1포인트는 가격 1 USDT입니다. 청산한 그 가격보다 이 값 이상 높으면 롱, "
+         "낮으면 숏으로 들어갑니다. 분봉이 시작된 시가는 기준이 아닙니다. "
+         "그 안에서는 기다립니다. 기본 250포인트.",
+)
+_sync_reentry_rule(_reentry_tf, float(_reentry_points))
 st.caption(
-    f"청산 후 자동 재진입: {_reentry_tf} 진행 중 봉의 시가에서 "
+    f"청산 후 자동 재진입: 청산한 가격에서 "
     f"{float(_reentry_points):g}포인트(USDT) 이상 오르면 롱, 내리면 숏. "
-    "범위 안이면 진입하지 않습니다. 방금 닫힌 포지션과 같은 방향도 이 규칙이 그렇게 말하면 허용합니다."
+    "5분봉을 비롯한 봉의 시작 시가와는 무관합니다. 범위 안이면 진입하지 않습니다. "
+    "방금 닫힌 포지션과 같은 방향도 이 규칙이 그렇게 말하면 허용합니다."
 )
 
 st.subheader("추가 진입 간격 (그리드 간격)")
@@ -508,6 +500,24 @@ with _save_col:
             st.toast("저장했습니다.")
 
 
+def _show_next_action(col, text: str) -> None:
+    """다음 행동. 칸보다 길어도 줄바꿈하고, 마우스를 올리면 전체 문장을 보여 준다."""
+    import html
+
+    raw = text or "-"
+    safe = html.escape(raw, quote=True)
+    col.markdown(
+        (
+            f'<div title="{safe}" style="min-height:4.6rem;color:inherit;">'
+            '<div style="font-size:14px;opacity:0.65;line-height:1.2;">다음 행동</div>'
+            '<div style="margin-top:0.2rem;font-size:15px;font-weight:600;'
+            'line-height:1.35;white-space:normal;overflow-wrap:anywhere;">'
+            f"{safe}</div></div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+
 def _fmt_px(v: float) -> str:
     return f"{v:,.4f}" if v else "-"
 
@@ -535,7 +545,7 @@ def _render_grid_status(s, entry: dict) -> None:
     action = str(getattr(s, "next_action_ko", "") or "")
     if not action:
         action = "포지션 유지" if held else "대기"
-    c3.metric("다음 행동", action)
+    _show_next_action(c3, action)
     status = str(getattr(s, "cycle_status_ko", "") or "")
     if status:
         st.caption(status)
@@ -559,7 +569,7 @@ def _render_grid_status(s, entry: dict) -> None:
             f"(이 회차 계좌 {use_iv * 100:.2f}% = 가격 {price_pct(use_iv, lev) * 100:.3f}%)"
         )
         st.caption(
-            f"걸 가격 {_fmt_px(level)} · 평균 대비 {_dist_txt(level, avg)} · "
+            f"다음 진입 가격 {_fmt_px(level)} · 평균 대비 {_dist_txt(level, avg)} · "
             f"현재가 대비 {_dist_txt(level, last)} · "
             f"선주문 {_fmt_px(rest_px)} × {rest_qty:g} {rest_st or '없음'}"
         )

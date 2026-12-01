@@ -26,7 +26,6 @@ from strategies.strategy_01_grid_martingale.entry_amount import (
 )
 from strategies.strategy_01_grid_martingale.reentry_move import (
     DEFAULT_REENTRY_TF,
-    current_window_open,
     normalize_points,
     normalize_timeframe,
     reentry_side,
@@ -110,7 +109,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._awaiting_entry: bool = True
         self.direction_tf: str = config.get("direction_tf", "15m")
         self.entry_tf: str = config.get("entry_tf", "1m")
-        # 청산 후 재진입만 쓰는 기준 창. 사이클 중 추세 전환(direction_tf)과는 별개다.
+        # 설정에 남은 값. 재진입 방향은 분봉이 아니라 청산가 대비 포인트로 정한다.
         self.reentry_tf: str = normalize_timeframe(config.get("reentry_tf")) or DEFAULT_REENTRY_TF
         self.reentry_points: float = normalize_points(config.get("reentry_points"))
 
@@ -226,8 +225,8 @@ class GridMartingaleStrategy(BaseStrategy):
         self._commit_depth: int = 0          # 체결 반영 중에는 틱이 청산·재진입을 끼워 넣지 않는다
         self._entry_inflight: bool = False   # 첫 진입 주문 진행 중 (수량 반영 전 재시작 방지)
         self._suppress_auto_cycle: bool = False  # 수동 강제청산 시 자동 재진입 억제
-        self._pending_reentry: bool = False      # 청산 뒤 기준 시가 대비 포인트 이동을 기다리는 중
-        self._reentry_candles: List[Dict[str, Any]] = []
+        self._pending_reentry: bool = False      # 청산가 대비 포인트 이동을 기다리는 중
+        self._reentry_anchor: float = 0.0        # 재진입을 재는 청산 가격
         self._ensure_kline: Any = None
         self._last_fill_ts: float = 0.0
         self._bg_tasks: set = set()
@@ -480,7 +479,14 @@ class GridMartingaleStrategy(BaseStrategy):
         return ""
 
     def _reentry_wait_text(self) -> str:
-        return wait_text(self.reentry_tf, self.reentry_points)
+        return wait_text(self.reentry_points, self._reentry_anchor)
+
+    def _exit_anchor_price(self) -> float:
+        """청산 시점의 가격. 마지막 체결 틱이 있으면 그 값, 없으면 대시보드 현재가."""
+        px = float(self._last_ticker_price or 0.0)
+        if px <= 0:
+            px = float(shared.get_state().last_price or 0.0)
+        return px if px > 0 else 0.0
 
     def bind_kline_feed(self, ensure: Any) -> None:
         """매매 페이지에서 기준 타임프레임을 바꾸면 그 캔들을 구독한다."""
@@ -753,17 +759,13 @@ class GridMartingaleStrategy(BaseStrategy):
             return "long"
         return side
 
-    def _reference_candles(self) -> List[Dict[str, Any]]:
-        if self._reentry_candles:
-            return self._reentry_candles
-        return get_candles(self.reentry_tf, limit=30)
-
     def _arm_reentry_wait(self) -> None:
         """자동 재진입이 허용된 청산 직후. 바로 시장가에 들어가지 않고 움직임을 기다린다."""
         self._entry_inflight = False
         self._pending_reentry = True
         self._awaiting_entry = True
         self.initial_direction = ""
+        self._reentry_anchor = self._exit_anchor_price()
         text = self._reentry_wait_text()
         shared.update_state(
             awaiting_entry=True,
@@ -778,7 +780,7 @@ class GridMartingaleStrategy(BaseStrategy):
         async_logger.info(f"[{self.symbol}] {text}", "Strategy01")
 
     async def _maybe_reenter_from_price(self, price: float) -> None:
-        """기준 봉 시가 대비 현재가가 설정 포인트 이상이면 그 방향으로 첫 진입한다."""
+        """청산가 대비 현재가가 설정 포인트 이상이면 그 방향으로 첫 진입한다."""
         if (not self._pending_reentry or self._entry_inflight or self._cycling
                 or self._suppress_auto_cycle):
             return
@@ -787,18 +789,22 @@ class GridMartingaleStrategy(BaseStrategy):
         st = shared.get_state()
         if st.is_paused or not getattr(st, "auto_reentry", True):
             return
-        now_ms = int(time.time() * 1000)
-        opened = current_window_open(self._reference_candles(), self.reentry_tf, now_ms)
-        if opened is None or price <= 0:
+        if price <= 0:
             return
-        side = reentry_side(price, opened, self.reentry_points)
+        anchor = float(self._reentry_anchor or 0.0)
+        if anchor <= 0:
+            self._reentry_anchor = float(price)
+            text = self._reentry_wait_text()
+            shared.update_state(cycle_status_ko=text, next_action_ko=text)
+            return
+        side = reentry_side(price, anchor, self.reentry_points)
         if side not in ("long", "short"):
             return
         if (side == "long" and not self.use_long) or (side == "short" and not self.use_short):
             return
-        delta = float(price) - float(opened)
+        delta = float(price) - anchor
         async_logger.info(
-            f"[{self.symbol}] {self.reentry_tf} 시가 {opened:.4f} 대비 {delta:+.4f}포인트 "
+            f"[{self.symbol}] 청산가 {anchor:.4f} 대비 {delta:+.4f}포인트 "
             f"(기준 {self.reentry_points:g}) → {side} 재진입",
             "Strategy01",
         )
@@ -1266,12 +1272,7 @@ class GridMartingaleStrategy(BaseStrategy):
     async def on_kline(self, interval: str, candles: List[Dict]) -> None:
         if not self.is_active or not candles:
             return
-        was_waiting = self._awaiting_entry
-        if interval == self.reentry_tf:
-            self._reentry_candles = list(candles)[-30:]
-            if self._pending_reentry:
-                await self._maybe_reenter_from_price(self._last_ticker_price)
-        if was_waiting or self._awaiting_entry:
+        if self._awaiting_entry:
             return
 
         last = candles[-1]
@@ -1625,7 +1626,7 @@ class GridMartingaleStrategy(BaseStrategy):
     async def _finish_stop_already_closed(self, side: str) -> None:
         """거래소 스탑이 이미 포지션을 닫았다. 실패로 남기지 않고 바스켓을 마감한다.
 
-        자동 재진입이 켜져 있으면 바로 시장가에 들어가지 않고, 기준 봉 시가 대비
+        자동 재진입이 켜져 있으면 바로 시장가에 들어가지 않고, 청산가 대비
         포인트 대기로 넘긴다.
         """
         async_logger.info(
@@ -2581,7 +2582,6 @@ class GridMartingaleStrategy(BaseStrategy):
         reentry_changed = False
         if "reentry_tf" in knobs and knobs["reentry_tf"] != self.reentry_tf:
             self.reentry_tf = knobs["reentry_tf"]
-            self._reentry_candles = []
             self._request_kline(self.reentry_tf)
             reentry_changed = True
         if "reentry_points" in knobs:
@@ -2805,5 +2805,5 @@ class GridMartingaleStrategy(BaseStrategy):
         self._bar_close = 0.0
         self._pending = {"long": "", "short": ""}
         await self._ensure_basket()
-        # 직전 추세로 바로 시장가 진입하지 않는다. 기준 봉 시가에서 포인트가 움직이면 들어간다.
+        # 직전 추세로 바로 시장가 진입하지 않는다. 청산가에서 포인트가 움직이면 들어간다.
         self._arm_reentry_wait()

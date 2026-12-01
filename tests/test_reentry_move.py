@@ -1,4 +1,4 @@
-"""청산 후 재진입은 기준 타임프레임 시가에서 설정 포인트 이상 움직일 때만 한다."""
+"""청산 후 재진입은 청산가에서 설정 포인트 이상 움직일 때만 한다."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,6 @@ from strategies.strategy_01_grid_martingale.grid_martingale import GridMartingal
 from strategies.strategy_01_grid_martingale.reentry_move import (
     DEFAULT_REENTRY_POINTS,
     DEFAULT_REENTRY_TF,
-    current_window_open,
     normalize_points,
     normalize_timeframe,
     reentry_side,
@@ -27,19 +26,21 @@ from tests.test_strategy_live_flow import (
 from ui import state as shared
 
 
-def test_direction_is_price_versus_window_open_not_candle_body() -> None:
+def test_direction_is_move_from_the_exit_price() -> None:
     assert DEFAULT_REENTRY_TF == "5m"
     assert DEFAULT_REENTRY_POINTS == 250.0
-    # 시가 대비 +250 이상이면 롱. 몸통(종가-시가)이 아니라 현재가다.
+    # 청산가 대비 +250 이상이면 롱. 봉 시가나 몸통이 아니다.
     assert reentry_side(60250.0, 60000.0, 250) == "long"
     assert reentry_side(60000.0 + 250.0, 60000.0, 250) == "long"
     assert reentry_side(59750.0, 60000.0, 250) == "short"
     assert reentry_side(60000.0 - 250.0, 60000.0, 250) == "short"
-    # 범위 안(정확히 250 미만)은 기다린다. 249 도, 몸통이 커 보여도 현재가가 안이면 빈 값.
+    # 범위 안(정확히 250 미만)은 기다린다.
     assert reentry_side(60249.0, 60000.0, 250) == ""
     assert reentry_side(59751.0, 60000.0, 250) == ""
     assert reentry_side(60000.0, 60000.0, 250) == ""
-    # 위·아래가 동시에 성립하면 짧은 움직임으로 들어가지 않는다.
+    # 청산가에서 10포인트만 움직이면, 봉 시가 기준으로는 커 보여도 들어가지 않는다.
+    assert reentry_side(61010.0, 61000.0, 250) == ""
+    assert reentry_side(61250.0, 61000.0, 250) == "long"
     assert reentry_side(60000.0, 60000.0, 0) == ""
     assert normalize_points(None) == 250.0
     assert normalize_points(0) == 250.0
@@ -47,34 +48,11 @@ def test_direction_is_price_versus_window_open_not_candle_body() -> None:
     assert normalize_timeframe("5M") == "5m"
     assert normalize_timeframe("1h") == "1H"
     assert normalize_timeframe("nope") == ""
-
-
-def test_only_the_current_period_open_counts() -> None:
-    dur = 300_000
-    now = 1_700_000_100_000
-    period = (now // dur) * dur
-    previous = {
-        "ts": period - dur,
-        "open": 50000.0,  # 이전 봉은 이미 1,000 포인트 위지만 창이 지났다
-        "high": 62000.0,
-        "low": 50000.0,
-        "close": 61000.0,
-    }
-    forming = {
-        "ts": period,
-        "open": 61000.0,
-        "high": 64000.0,   # 꼬리는 위·아래 모두 넘는다
-        "low": 58000.0,
-        "close": 61010.0,  # 몸통은 10. 현재가가 범위 안이면 신호가 아니다
-    }
-    assert current_window_open([previous], "5m", now) is None
-    assert current_window_open([previous, forming], "5m", now) == pytest.approx(61000.0)
-    # 진행 중 봉의 시가 대비 현재가. 고가·저가·몸통은 방향이 아니다.
-    assert reentry_side(61010.0, 61000.0, 250) == ""
-    assert reentry_side(61250.0, 61000.0, 250) == "long"
-    assert reentry_side(60750.0, 61000.0, 250) == "short"
-    assert "250" in wait_text("5m", 250)
-    assert "5m" in wait_text("5m", 250)
+    text = wait_text(250, 61000.0)
+    assert "250" in text
+    assert "61,000" in text
+    assert "시가" not in text
+    assert "청산한 가격에서" in wait_text(250)
 
 
 @pytest.fixture()
@@ -113,7 +91,9 @@ def test_default_threshold_waits_then_enters_that_side(env) -> None:
             assert len(_market_opens(rest)) == before
 
             price = float(strat._last_ticker_price or rest.price)
-            # 시가에서 10포인트만 움직이면 기본 250 안이라 기다린다.
+            assert strat._reentry_anchor == pytest.approx(price)
+            assert "시가" not in shared.get_state().cycle_status_ko
+            # 청산가에서 10포인트만 움직이면 기본 250 안이라 기다린다.
             await push_reentry_move(strat, price, side="long", points=10)
             await asyncio.sleep(0.05)
             assert len(_market_opens(rest)) == before
@@ -160,36 +140,27 @@ def test_later_window_and_custom_points_and_short(env) -> None:
             await strat._execute_basket_close("tp", restart=True)
             before = len(_market_opens(rest))
 
-            # 이전 15분봉의 큰 움직임은 현재 창이 아니면 무시한다.
-            from strategies.strategy_01_grid_martingale.reentry_move import timeframe_ms
+            # 이전 봉 시가가 청산가보다 5,000 포인트 낮아도 그 시가로는 들어가지 않는다.
             import time
-            from unittest.mock import patch
 
             now_ms = int(time.time() * 1000)
-            dur = timeframe_ms("15m")
-            period = (now_ms // dur) * dur
-            if now_ms - period > dur - 5_000:
-                now_ms = period + dur // 2
-                period = (now_ms // dur) * dur
             price = float(strat._last_ticker_price or rest.price)
+            assert strat._reentry_anchor == pytest.approx(price)
             old = {
-                "ts": period - dur,
+                "ts": now_ms - 900_000,
                 "open": price - 5_000,
                 "high": price,
                 "low": price - 5_000,
                 "close": price,
                 "volume": 0.0,
             }
-            with patch(
-                "strategies.strategy_01_grid_martingale.grid_martingale.time.time",
-                return_value=now_ms / 1000.0,
-            ):
-                await strat.on_kline("15m", [old])
-                await strat.on_ticker(price, now_ms)
+            await strat.on_kline("15m", [old])
+            await strat.on_ticker(price, now_ms)
             assert strat._pending_reentry
+            assert strat._reentry_anchor == pytest.approx(price)
             assert len(_market_opens(rest)) == before
 
-            # 현재 창에서 399 는 대기, 400 아래면 숏. 직전 포지션은 롱이었다.
+            # 청산가에서 399 는 대기, 400 아래면 숏. 직전 포지션은 롱이었다.
             await push_reentry_move(strat, price, side="short", points=399)
             await asyncio.sleep(0.05)
             assert len(_market_opens(rest)) == before

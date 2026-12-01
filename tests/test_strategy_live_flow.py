@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any, Dict, List, Optional
-from unittest.mock import patch
 
 import pytest
 
@@ -112,37 +111,21 @@ async def push_reentry_move(
     side: str = "long",
     points: float | None = None,
 ) -> None:
-    """기준 봉 시가를 맞춰, price 가 그 시가에서 side 쪽으로 points 만큼 온 상태를 넣는다.
+    """청산가에서 side 쪽으로 points 만큼 움직인 현재가를 넣는다.
 
     points 를 생략하면 전략에 저장된 기준(기본 250)과 같게 맞춘다.
     그보다 작게 주면 범위 안이라 진입하지 않는다.
+    앵커가 아직 없으면 price 를 청산가로 둔다.
     """
-    from strategies.strategy_01_grid_martingale.reentry_move import timeframe_ms
-
     need = float(strat.reentry_points if points is None else points)
-    dur = timeframe_ms(strat.reentry_tf) or 300_000
+    anchor = float(getattr(strat, "_reentry_anchor", 0.0) or 0.0)
+    if anchor <= 0:
+        anchor = float(price)
+        strat._reentry_anchor = anchor
+    target = anchor + need if side == "long" else anchor - need
     now_ms = int(time.time() * 1000)
-    period = (now_ms // dur) * dur
-    if now_ms - period > dur - 5_000:
-        now_ms = period + dur // 2
-        period = (now_ms // dur) * dur
-    now_sec = now_ms / 1000.0
-    opened = float(price) - need if side == "long" else float(price) + need
-    candle = {
-        "ts": period,
-        "open": opened,
-        "high": max(float(price), opened),
-        "low": min(float(price), opened),
-        "close": float(price),
-        "volume": 0.0,
-    }
-    with patch(
-        "strategies.strategy_01_grid_martingale.grid_martingale.time.time",
-        return_value=now_sec,
-    ):
-        await strat.on_kline(strat.reentry_tf, [candle])
-        if strat._pending_reentry:
-            await strat.on_ticker(float(price), now_ms)
+    if strat._pending_reentry:
+        await strat.on_ticker(float(target), now_ms)
 
 
 async def _wait_for(cond, timeout: float = 5.0) -> None:
@@ -220,7 +203,7 @@ def test_entry_is_real_order_and_stop_waits_then_exits_and_reenters(env) -> None
             rest.price = 59800.0
             await strat.on_ticker(59800.0, ts)
 
-            # 청산 직후에는 시장가 재진입을 하지 않고, 기준 시가 대비 포인트 이동을 기다린다.
+            # 청산 직후에는 시장가 재진입을 하지 않고, 청산가 대비 포인트 이동을 기다린다.
             await _wait_for(lambda: any(c["trade"] == "close" for c in rest.calls))
             await _wait_for(lambda: strat._pending_reentry and strat._awaiting_entry)
             assert sum(1 for c in rest.calls if c["trade"] == "open" and c["type"] == "market") == 1
