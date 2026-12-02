@@ -62,19 +62,19 @@ st.markdown(
     .trade-live { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .trade-facts { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0.55rem; }
     .trade-live .lbl, .trade-facts .lbl {
-      font-size: 0.72rem;
+      font-size: 0.8rem;
       opacity: 0.62;
       line-height: 1.2;
     }
     .trade-live .val {
-      font-size: 1.12rem;
+      font-size: 1.32rem;
       font-weight: 650;
       line-height: 1.25;
       font-variant-numeric: tabular-nums;
     }
-    .trade-live .sub { font-size: 0.75rem; line-height: 1.2; }
+    .trade-live .sub { font-size: 0.84rem; line-height: 1.2; }
     .trade-facts .val {
-      font-size: 0.82rem;
+      font-size: 0.94rem;
       font-weight: 600;
       line-height: 1.3;
       font-variant-numeric: tabular-nums;
@@ -88,7 +88,7 @@ st.markdown(
       display: flex;
       justify-content: space-between;
       gap: 1rem;
-      font-size: 0.82rem;
+      font-size: 0.95rem;
       line-height: 1.35;
     }
     .trade-rule .k { opacity: 0.62; margin-right: 0.35rem; }
@@ -106,7 +106,8 @@ st.markdown(
     .trade-side.long { box-shadow: inset 3px 0 0 #3dd68c; }
     .trade-side.short { box-shadow: inset 3px 0 0 #ff6b6b; }
     .trade-side .hd { font-size: 0.84rem; font-weight: 650; line-height: 1.35; }
-    .trade-side .meta { margin-top: 0.1rem; font-size: 0.78rem; opacity: 0.84; line-height: 1.35; }
+    .trade-sides .trade-side .hd { font-size: 0.95rem; }
+    .trade-side .meta { margin-top: 0.1rem; font-size: 0.88rem; opacity: 0.84; line-height: 1.35; }
     .trade-note { margin-top: 0.4rem; font-size: 0.75rem; opacity: 0.7; line-height: 1.35; }
     .trade-holds {
       margin-top: 0.55rem;
