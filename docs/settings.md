@@ -27,7 +27,7 @@
 | `trading.initial_direction` | `long` | 첫 진입 방향 `long` / `short` |
 | ~~`trading.paper_mode`~~ | — | 폐지됨. 항상 실제 Bitget(실운영/데모)으로 주문 |
 | `grid.trail_activate_pct` | `0.003` | 따라가는 스탑 가동 최소 수익(평균가 대비). 0이면 즉시 가동 |
-| `grid.avg_exit_profit_pct` | `0.01` | 평균가 대비 청산. 1%면 롱은 평균×1.01, 숏은 평균×0.99에 닿으면 그 방향을 청산. 0이면 끄고 따라가는 스탑만 사용 |
+| `grid.avg_exit_profit_pct` | `0.01` | 평균가 대비 청산. 1%면 롱은 평균×1.01, 숏은 평균×0.99에 닿으면 그 방향의 절반을 익절하고 잔량은 본전·트레일링. 절반이 최소 수량 이하면 전량. 0이면 끄고 따라가는 스탑만 사용 |
 
 ## 주문 경로 설정
 
@@ -42,7 +42,7 @@
 
 | 키 | 기본값 | 설명 |
 |----|--------|------|
-| `timeframe.direction_tf` | `15m` | 추세 판단 타임프레임 |
+| `timeframe.direction_tf` | `5m` | 추세 판단 타임프레임 |
 | `timeframe.entry_tf` | `1m` | 재진입 방향 보조 판단용 (추가 진입은 ticker 실시간 감시라 봉 마감과 무관) |
 
 지원값: `1m` `3m` `5m` `10m` `15m` `30m` `1H` `4H` `6H` `12H` `1D` 또는 커스텀 `Xm`
@@ -54,7 +54,7 @@
 | `grid.initial_lot` | `0.01` | 계산값 | 최초 진입 랏 |
 | `grid.lot_multiplier` | `1.2` | `1.2` | 마틴게일 랏 배수 |
 | `grid.base_interval` | `0.06` | 사용자 조정 | 불리한 쪽 추가 간격 (계좌 미실현 손실%). 가격% = 값/레버리지. 10배면 0.6% |
-| `grid.winner_add_interval` | `0.06` | `0.06` | 이긴 쪽 추격·비중 이동 반복 간격. base_interval 과 별개 |
+| `grid.winner_add_interval` | `0.08` | `0.08` | 이긴 쪽 추격·비중 이동 반복 간격. base_interval 과 별개. 횡보 상단 추격을 줄이려고 0.06보다 넓다 |
 | `grid.expand_start` | `6` | `6` | 이 회차부터 간격 확대 (1~5회차는 base, 6회차부터) |
 | `grid.basket_tp` | `0.05` | 사용자 조정 | 바스켓 익절 목표 (합산 수익%) |
 | `grid.max_entries_per_side` | `99` | `99` | 한 방향 최대 추가 진입 횟수 |

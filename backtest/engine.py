@@ -85,7 +85,7 @@ class BacktestEngine:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.symbol: str = config["symbol"]
-        self.direction_tf: str = config.get("direction_tf", "15m")
+        self.direction_tf: str = config.get("direction_tf", "5m")
         self.investment: float = float(config.get("investment_usdt", 100.0))
 
         # 결과 저장

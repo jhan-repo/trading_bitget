@@ -188,7 +188,7 @@ def _defaults() -> dict:
         "first_entry_usdt": float((cfg.get("grid") or {}).get("first_entry_usdt") or 0.0),
         "first_entry_unit": normalize_entry_unit((cfg.get("grid") or {}).get("first_entry_unit")),
         "base_interval": float((cfg.get("grid") or {}).get("base_interval") or 0.06),
-        "winner_add_interval": float((cfg.get("grid") or {}).get("winner_add_interval") or 0.06),
+        "winner_add_interval": float((cfg.get("grid") or {}).get("winner_add_interval") or 0.08),
         "expand_interval": bool((cfg.get("grid") or {}).get("expand_interval", True)),
         "expand_start": int((cfg.get("grid") or {}).get("expand_start") or 6),
         "expand_ratio": float((cfg.get("grid") or {}).get("expand_ratio") or 1.1),
@@ -282,7 +282,7 @@ def _strategy_from_state() -> dict:
         base = float(st.session_state.get("trade_interval_account_pct") or 6.0) / 100.0
     return {
         "base_interval": base,
-        "winner_add_interval": float(st.session_state.get("trade_winner_interval_pct") or 6.0) / 100.0,
+        "winner_add_interval": float(st.session_state.get("trade_winner_interval_pct") or 8.0) / 100.0,
         "trail_stop_pct": float(st.session_state.get("trade_trail_stop_pct") or 70.0) / 100.0,
         "lot_multiplier": float(st.session_state.get("trade_lot_mult") or 1.2),
         "max_entries_per_side": int(st.session_state.get("trade_max_entries") or 8),
@@ -524,7 +524,7 @@ with _form_col:
                 "금액 단위",
                 list(ENTRY_UNITS),
                 "first_entry_unit",
-                lambda u: "증거금" if u == ENTRY_UNIT_COST else "명목",
+                lambda u: "COST" if u == ENTRY_UNIT_COST else "VALUE",
                 "Bitget 주문 창과 같습니다. 증거금(cost-usdt)은 이 주문에 넣는 금액이고 "
                 "포지션 명목가치는 금액 × 레버리지입니다. 명목(value-usdt)은 포지션 가치이고 "
                 "증거금은 금액 ÷ 레버리지입니다.",
@@ -999,7 +999,7 @@ def render_action() -> None:
         st.markdown("**실행**")
         side = "롱" if entry["direction"] == "long" else "숏"
         mm_label = "격리" if entry["margin"] == "isolated" else "교차"
-        unit_name = "증거금" if unit == ENTRY_UNIT_COST else "명목"
+        unit_name = "COST" if unit == ENTRY_UNIT_COST else "VALUE"
         px = f"{s.last_price:,.4f}" if s.last_price else "-"
         summary = (
             f"{entry['symbol'] or '-'} · {side} · {unit_name} {amount:,.2f} USDT · "

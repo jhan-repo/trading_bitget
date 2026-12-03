@@ -83,7 +83,7 @@ def test_chase_above_market_is_not_a_marketable_post_only() -> None:
     assert plan.action == "none" and plan.kind == "chase"
     assert plan.level == pytest.approx(CHASE_LEVEL)
 
-    # 이미 위로 통과한 추격만 시장가 한 번
+    # 조금 위로 통과한 추격은 매수호가 post_only. 멀리 지나면 시장가 한 번.
     hit = plan_resting_add(
         adverse_allowed=False,
         adverse_level=0.0,
@@ -102,7 +102,56 @@ def test_chase_above_market_is_not_a_marketable_post_only() -> None:
         bid=59739.0,
         ask=59741.0,
     )
-    assert hit.action == "market" and hit.kind == "chase"
+    assert hit.action == "place" and hit.kind == "chase"
+    assert hit.level == pytest.approx(59739.0)
+    deep_last = CHASE_LEVEL * 1.004
+    deep = plan_resting_add(
+        adverse_allowed=False,
+        adverse_level=0.0,
+        adverse_qty=0.0,
+        adverse_through=False,
+        chase_allowed=True,
+        chase_level=CHASE_LEVEL,
+        chase_qty=FIRST_QTY,
+        chase_through=True,
+        has_resting=False,
+        resting_kind="",
+        resting_price=0.0,
+        resting_qty=0.0,
+        side="long",
+        last=deep_last,
+        bid=deep_last - 0.1,
+        ask=deep_last + 0.1,
+    )
+    assert deep.action == "market" and deep.kind == "chase"
+
+
+def test_stale_ask_does_not_market_a_chase_still_below_the_level() -> None:
+    """현재가 59576, 추격 59602. 멀리 남은 매도호가로 통과했다고 시장가 사지 않는다."""
+    last = 59576.8
+    level = 59602.8042
+    through = price_through("long", level, last, last - 0.1, 59620.0, kind="chase")
+    assert through is False
+    plan = plan_resting_add(
+        adverse_allowed=False,
+        adverse_level=0.0,
+        adverse_qty=0.0,
+        adverse_through=False,
+        chase_allowed=True,
+        chase_level=level,
+        chase_qty=FIRST_QTY,
+        chase_through=through,
+        has_resting=False,
+        resting_kind="",
+        resting_price=0.0,
+        resting_qty=0.0,
+        side="long",
+        last=last,
+        bid=last - 0.1,
+        ask=59620.0,
+    )
+    assert plan.action == "none"
+    assert plan.kind == "chase"
 
 
 def test_uta_fill_reads_avg_price_and_close_side() -> None:

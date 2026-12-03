@@ -2,7 +2,8 @@
 
 진입 직후 같은 5분봉(종가=체결가)을 본전 이탈로 세지 않는다.
 한쪽만 있을 때 본전 아래 종가가 confirm_bars 만큼 모여도 반대 방향은 열지 않는다.
-숏·롱 추격 지정가는 호가를 가로지르면 걸지 않고, 레벨을 통과하면 시장가 한 번이다.
+숏·롱 추격 지정가는 호가를 가로지르면 그 가격에 걸지 않는다.
+레벨을 조금 넘기면 호가의 post_only 를 먼저 걸고, 멀리 통과하면 시장가 한 번이다.
 """
 from __future__ import annotations
 
@@ -227,11 +228,15 @@ def test_short_and_long_chase_are_not_posted_on_the_wrong_side() -> None:
     long = _chase_plan("long", 59718.6, 59295.9, 59295.8, 59296.0, False)
     assert long.action == "none" and long.kind == "chase"
 
-    # 레벨을 통과하면 시장가 한 번. 지정가를 다시 걸지 않는다.
+    # 조금 넘기면 시장가 대신 호가 post_only. 멀리 지나면 시장가 한 번.
     fallen = _chase_plan("short", SHORT_CHASE, SHORT_CHASE - 10, SHORT_CHASE - 11, SHORT_CHASE - 9, True)
-    assert fallen.action == "market" and fallen.kind == "chase"
+    assert fallen.action == "place" and fallen.kind == "chase"
+    assert fallen.level == pytest.approx(SHORT_CHASE - 9)
     risen = _chase_plan("long", 59718.6, 59740.0, 59739.0, 59741.0, True)
-    assert risen.action == "market" and risen.kind == "chase"
+    assert risen.action == "place" and risen.kind == "chase"
+    assert risen.level == pytest.approx(59739.0)
+    deep = _chase_plan("long", 59718.6, 59718.6 * 1.004, 59718.6 * 1.004 - 0.1, 59718.6 * 1.004 + 0.1, True)
+    assert deep.action == "market" and deep.kind == "chase"
 
     # 물타기 지정가는 호가 바깥(롱은 아래, 숏은 위)이라 그대로 둔다
     adverse = plan_resting_add(
@@ -278,7 +283,7 @@ class _RejectCrossing(FakeRest):
 
 
 def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None:
-    """추격 지정가를 억지로 걸어도 같은 가격을 반복하지 않고, 통과하면 시장가 한 번."""
+    """추격은 조금 넘기면 post_only 한 번, 멀리 지나면 시장가 한 번. 같은 가격을 반복하지 않는다."""
 
     async def _one(side: str) -> None:
         await db.init(str(env / f"chase_{side}.db"))
@@ -341,17 +346,33 @@ def test_chase_through_is_one_market_not_a_cancel_loop(env, monkeypatch) -> None
                 c for c in rest.calls
                 if c["type"] == "market" and c["hold"] == side and c["trade"] == "open"
             ]
-            assert len(markets) == 2  # 첫 진입 + 추격 한 번
-            assert limits() == []
+            # 5포인트만 넘긴 추격은 테이커 대신 호가 post_only 한 번
+            assert len(markets) == 1
+            assert len(limits()) == 1
+            assert limits()[0]["tif"] == "post_only"
             for i in range(4):
                 await strat.on_ticker(rest.price, 200 + i)
                 await _drain(strat)
+            assert len(limits()) == 1
             markets_after = [
                 c for c in rest.calls
                 if c["type"] == "market" and c["hold"] == side and c["trade"] == "open"
             ]
-            assert len(markets_after) == 2
-            assert limits() == []
+            assert len(markets_after) == 1
+            if side == "long":
+                rest.price = level * 1.004
+            else:
+                rest.price = level * 0.996
+            shared.update_state(
+                bid_price=rest.price - 0.1, ask_price=rest.price + 0.1, last_price=rest.price,
+            )
+            await strat.on_ticker(rest.price, 300)
+            await _drain(strat)
+            markets_deep = [
+                c for c in rest.calls
+                if c["type"] == "market" and c["hold"] == side and c["trade"] == "open"
+            ]
+            assert len(markets_deep) == 2  # 첫 진입 + 멀리 통과한 추격 한 번
         finally:
             strat.is_active = False
             task.cancel()

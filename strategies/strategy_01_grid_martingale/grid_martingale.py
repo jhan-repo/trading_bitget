@@ -56,6 +56,7 @@ from strategies.strategy_01_grid_martingale.hedge_cycle import (
     investment_loss_pct,
     lock_label,
     parse_knobs,
+    partial_reduce_qty,
     price_distance,
 )
 from strategies.strategy_01_grid_martingale.resting_add import (
@@ -90,6 +91,14 @@ _GRID_RETRY_SEC = 0.5
 _GRID_MAKER_TIMEOUT_SEC = 2.0
 # 거래소 스탑 수정이 거절되면 틱마다 다시 두드리지 않는다.
 _STOP_RETRY_SEC = 1.0
+# 평균+설정%에 닿으면 이 비율만 먼저 익절하고, 잔량은 본전·트레일링으로 남긴다.
+_AVG_EXIT_PARTIAL = 0.5
+_REDUCE_REASON_KO = {
+    "min_order": "축소 수량이 최소 주문 미만",
+    "remain": "축소 후 잔량이 최소 주문 이하",
+    "fee": "축소 수량이 최소 부분청산 이하",
+    "full": "전량",
+}
 
 
 class GridMartingaleStrategy(BaseStrategy):
@@ -110,7 +119,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self.investment: float = float(config.get("investment_usdt", 100.0))
         self.initial_direction: str = ""
         self._awaiting_entry: bool = True
-        self.direction_tf: str = config.get("direction_tf", "15m")
+        self.direction_tf: str = config.get("direction_tf", "5m")
         self.entry_tf: str = config.get("entry_tf", "1m")
         # 설정에 남은 값. 재진입 방향은 분봉이 아니라 청산가 대비 포인트로 정한다.
         self.reentry_tf: str = normalize_timeframe(config.get("reentry_tf")) or DEFAULT_REENTRY_TF
@@ -127,7 +136,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self.base_interval: float = g.get("base_interval", defaults["base_interval"])
         # 이긴 쪽 추격·비중 이동 반복. 그리드(불리한 쪽) 간격과 따로 저장한다.
         self.winner_add_interval: float = float(
-            g.get("winner_add_interval", defaults.get("winner_add_interval", 0.06)) or 0.06
+            g.get("winner_add_interval", defaults.get("winner_add_interval", 0.08)) or 0.08
         )
         self.basket_tp: float = g.get("basket_tp", defaults["basket_tp"])
         self.max_entries: int = g.get("max_entries_per_side", defaults["max_entries_per_side"])
@@ -157,7 +166,8 @@ class GridMartingaleStrategy(BaseStrategy):
         self.trail_activate_pct: float = float(
             g.get("trail_activate_pct", defaults["trail_activate_pct"])
         )
-        # 평균가 대비 청산 비율. 0.01 이면 롱은 평균×1.01, 숏은 평균×0.99 에 닿으면 청산.
+        # 평균가 대비 청산 비율. 0.01 이면 롱은 평균×1.01, 숏은 평균×0.99.
+        # 그 가격에서는 절반만 익절하고, 잔량은 본전·트레일링으로 남긴다.
         self.avg_exit_profit_pct: float = float(
             g.get("avg_exit_profit_pct", defaults["avg_exit_profit_pct"])
         )
@@ -195,6 +205,8 @@ class GridMartingaleStrategy(BaseStrategy):
         self._trail_consumed = {"long": 0.0, "short": 0.0}
         self._lock_ratio = {"long": 0.0, "short": 0.0}
         self._chase_anchor = {"long": 0.0, "short": 0.0}
+        # 평균+설정%에서 절반을 이미 익절한 방향. 잔량은 같은 가격에 다시 전량으로 닫지 않는다.
+        self._avg_exit_banked = {"long": False, "short": False}
         self._resting = {
             "long": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
             "short": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
@@ -282,6 +294,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._trail_consumed[side] = 0.0
         self._lock_ratio[side] = 0.0
         self._chase_anchor[side] = 0.0
+        self._avg_exit_banked[side] = False
         self._under_bars[side] = 0
         self._opened_ms[side] = 0
         self._rejected_limit[side] = 0.0
@@ -841,6 +854,14 @@ class GridMartingaleStrategy(BaseStrategy):
         except Exception:
             return 0.0
 
+    def _order_qty_unit(self) -> float:
+        """부분 청산을 자를 최소 수량. 수량 단위와 최소 주문 중 큰 값."""
+        step = self._qty_step()
+        minimum = self._min_order_qty()
+        if step > 0 and minimum > 0:
+            return max(step, minimum)
+        return step or minimum or 0.0
+
     def _entry_price(self) -> float:
         """진입 수량을 나눌 가격. 마지막 틱이 있으면 그 값, 없으면 공유 상태의 현재가."""
         return float(self._last_ticker_price or 0.0) or float(shared.get_state().last_price or 0.0)
@@ -1200,6 +1221,8 @@ class GridMartingaleStrategy(BaseStrategy):
             # 포지션 동기화 뒤 본전(even-break)으로 다시 잡는다.
             if price > 0 and not provisional and self._pending_kind.get(hold_side) == "chase":
                 self._chase_anchor[hold_side] = price
+            # 추가 진입으로 평균이 바뀌면 새 평균의 +설정%에서 다시 절반을 익절할 수 있다.
+            self._avg_exit_banked[hold_side] = False
             self._pending_kind[hold_side] = ""
             self._resting[hold_side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": "filled"}
             self._rejected_limit[hold_side] = 0.0
@@ -1469,14 +1492,15 @@ class GridMartingaleStrategy(BaseStrategy):
         eb = even_break_price(
             side, avg, qty, open_fee, funding, self.taker_fee_rate,
         )
-        # 평균+1% 청산이 켜져 있으면 그 가격이 스탑의 바닥이다.
-        # 수수료 본전(보통 0.1% 안쪽)만 넘긴 되돌림에는 미리 끊지 않는다.
-        # 그 가격에 닿은 청산은 _close_avg_exit 가 한다.
+        # 평균+설정% 절반 익절 전에는 그 가격이 스탑의 바닥이다.
+        # 수수료 본전만 넘긴 되돌림에는 미리 끊지 않고, 닿으면 _close_avg_exit 가 절반을 닫는다.
+        # 절반을 남긴 뒤에는 바닥을 본전으로 내려 잔량을 트레일링으로 가져간다.
         exit_px = avg_exit_price(side, avg, self.avg_exit_profit_pct)
-        if exit_px > 0 and price_reached_avg_exit(side, price, exit_px):
+        banked = bool(self._avg_exit_banked.get(side))
+        if exit_px > 0 and price_reached_avg_exit(side, price, exit_px) and not banked:
             self._trail_hit[side] = False
             return
-        floor = exit_px if exit_px > 0 else eb
+        floor = eb if banked else (exit_px if exit_px > 0 else eb)
         cleared = extreme_cleared_even_break(side, peak, floor)
         if not trail_armed(move_pct, self.trail_activate_pct, stored) and not cleared:
             self._trail_hit[side] = False
@@ -1824,25 +1848,49 @@ class GridMartingaleStrategy(BaseStrategy):
         return avg_exit_price(side, self._avg(side), self.avg_exit_profit_pct)
 
     async def _close_avg_exit(self, price: float) -> bool:
-        """평균가에서 설정 비율만큼 이익인 가격에 닿으면 그 방향을 시장가로 청산한다.
+        """평균가에서 설정 비율만큼 이익인 가격에 닿으면 그 방향의 절반을 먼저 익절한다.
 
-        자동진입만 있을 때도, 물타기로 평균이 바뀐 뒤에도 그 평균을 기준으로 한다.
-        롱은 그 가격 이상, 숏은 그 가격 이하로 되돌아오면 닫는다.
+        잔량은 본전을 바닥으로 한 트레일링으로 남긴다. 같은 평균에서 절반을 이미
+        익절한 방향은 그 가격에 다시 전량으로 닫지 않는다.
+        절반이 최소 주문 미만이거나, 남길 잔량이 최소 이하이거나, 절반이 최소
+        부분청산 이하면 그 방향은 전량으로 정리한다.
         """
         if self.avg_exit_profit_pct <= 0 or not self._tracker or self._closing_side:
             return False
         for side in ("long", "short"):
+            if self._avg_exit_banked.get(side):
+                continue
             qty = self._qty(side)
             avg = self._avg(side)
             exit_px = self._avg_exit_of(side)
             if qty <= 0 or not price_reached_avg_exit(side, price, exit_px):
                 continue
-            async_logger.info(
-                f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% 청산 "
-                f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f}",
-                "Strategy01",
-            )
-            await self._close_side(side, qty, price)
+            cut, why = partial_reduce_qty(qty, _AVG_EXIT_PARTIAL, self._order_qty_unit())
+            if cut <= 0:
+                continue
+            if why == "partial":
+                async_logger.info(
+                    f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% "
+                    f"절반 익절 {cut:.6f}/{qty:.6f} "
+                    f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f} "
+                    f"— 잔량은 본전·트레일링",
+                    "Strategy01",
+                )
+            else:
+                async_logger.info(
+                    f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% 전량 청산 "
+                    f"{cut:.6f} ({_REDUCE_REASON_KO.get(why, why)}) "
+                    f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f}",
+                    "Strategy01",
+                )
+            await self._close_side(side, cut, price)
+            left = self._qty(side)
+            # 청산이 실제로 수량을 줄였을 때만 잔량을 본전·트레일링으로 넘긴다.
+            # 주문이 거절되면 다음 틱에 절반 익절을 다시 시도한다.
+            if why == "partial" and 0 < left < qty - 1e-12:
+                self._avg_exit_banked[side] = True
+                if self.profit_trail:
+                    await self._advance_side_stop(side, price)
             return True
         return False
 
@@ -2386,15 +2434,24 @@ class GridMartingaleStrategy(BaseStrategy):
         self._suppress_auto_cycle = True
         try:
             if decision.reduce_loser and decision.loser in ("long", "short"):
-                qty = self._qty(decision.loser)
-                cut = qty * self.partial_close_ratio
-                if cut > 0:
+                loser = decision.loser
+                qty = self._qty(loser)
+                cut, why = partial_reduce_qty(qty, self.partial_close_ratio, self._order_qty_unit())
+                if cut > 0 and why == "partial":
                     async_logger.info(
-                        f"[{self.symbol}] 비중 이동 — {decision.loser} {cut:.6f} 축소 "
-                        f"(비율 {self.partial_close_ratio:.2f})",
+                        f"[{self.symbol}] 비중 이동 — {loser} {cut:.6f} 축소 "
+                        f"(비율 {self.partial_close_ratio:.2f}, 보유 {qty:.6f})",
                         "Strategy01",
                     )
-                    await self._close_side(decision.loser, cut, price)
+                    await self._close_side(loser, cut, price)
+                elif cut > 0:
+                    async_logger.info(
+                        f"[{self.symbol}] 비중 이동 — {loser} 전량 {cut:.6f} 청산 "
+                        f"({_REDUCE_REASON_KO.get(why, why)}, "
+                        f"비율 {self.partial_close_ratio:.2f} 로는 {qty * self.partial_close_ratio:.6f})",
+                        "Strategy01",
+                    )
+                    await self._close_side(loser, cut, price)
             add = decision.add_winner
             winner = decision.winner
             if add and winner in ("long", "short") and self._leader and winner != self._leader and self._risk:
@@ -2462,7 +2519,22 @@ class GridMartingaleStrategy(BaseStrategy):
                 self._rejected_limit[side] = 0.0
             elif plan.action in ("place", "replace") and self._limit_blocked(side, plan.level):
                 # 같은 post_only 가 이미 거절됐다. 취소 루프로 다시 걸지 않는다.
-                continue
+                # 추격이 이미 레벨을 지난 뒤에 거절됐으면 시장가 한 번으로 넘긴다.
+                ran = False
+                if plan.kind == "chase":
+                    ran = price_through(
+                        side, self._chase_level(side), price,
+                        float(shared.get_state().bid_price or 0.0),
+                        float(shared.get_state().ask_price or 0.0),
+                        kind="chase",
+                    )
+                if not ran:
+                    continue
+                plan = RestPlan(
+                    "market", "chase", self._chase_level(side) or plan.level, plan.qty,
+                    "추격 지정가 거절 — 시장가 한 번",
+                )
+                self._rejected_limit[side] = 0.0
             if self._grid_busy[side]:
                 continue
             # 실패한 직후만 짧게 쉰다. 처음 통과한 틱은 기다리지 않는다.

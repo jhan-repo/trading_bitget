@@ -200,10 +200,10 @@ with tab2:
     tf_opts = ["1m","3m","5m","10m","15m","30m","1H","4H","6H","12H","1D","custom"]
     tf_cfg = cfg.get("timeframe", {})
 
-    dtf = tf_cfg.get("direction_tf", "15m")
+    dtf = tf_cfg.get("direction_tf", "5m")
     etf = tf_cfg.get("entry_tf", "1m")
 
-    d_idx = tf_opts.index(dtf) if dtf in tf_opts else 4
+    d_idx = tf_opts.index(dtf) if dtf in tf_opts else 2
     e_idx = tf_opts.index(etf) if etf in tf_opts else 0
 
     direction_tf = st.selectbox("방향판단 TF (추세 전환 감지)", tf_opts, index=d_idx)
@@ -336,9 +336,10 @@ with tab3:
         "평균가 대비 청산 (%)",
         value=float(g.get("avg_exit_profit_pct", 0.01)) * 100,
         step=0.1, min_value=0.0, max_value=20.0, format="%.2f",
-        help="첫 진입과 추가 진입 모두, 그 방향의 평균가에서 이 비율만큼 이익인 가격에 닿으면 청산합니다. "
-             "롱은 평균보다 위, 숏은 평균보다 아래입니다. 1이면 평균의 1%입니다. "
-             "수수료만 반영한 본전(보통 0.1% 안쪽)보다 여유를 둔 값입니다. 0이면 이 청산은 끕니다.",
+        help="첫 진입과 추가 진입 모두, 그 방향의 평균가에서 이 비율만큼 이익인 가격에 닿으면 "
+             "수량의 절반을 먼저 익절합니다. 남은 물량은 본전을 바닥으로 한 트레일링으로 추세를 따라갑니다. "
+             "절반이 최소 주문보다 작거나 잔량이 최소 이하면 그 방향은 전량으로 정리합니다. "
+             "롱은 평균보다 위, 숏은 평균보다 아래입니다. 1이면 평균의 1%입니다. 0이면 이 청산은 끕니다.",
     ) / 100
 
     if st.button("그리드 파라미터 저장"):

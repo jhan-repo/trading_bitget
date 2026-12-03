@@ -70,7 +70,9 @@ with st.form("backtest_form"):
                                     min_value=1, max_value=100)
     with col2:
         tf_opts = ["1m","5m","15m","30m","1H","4H","1D"]
-        direction_tf = st.selectbox("방향판단 TF", tf_opts, index=2)
+        _saved_tf = str((cfg.get("timeframe") or {}).get("direction_tf") or "5m")
+        _tf_idx = tf_opts.index(_saved_tf) if _saved_tf in tf_opts else 1
+        direction_tf = st.selectbox("방향판단 TF", tf_opts, index=_tf_idx)
         investment = st.number_input("투자금 (USDT)",
                                       value=float(cfg.get("trading", {}).get("investment_usdt", 100.0)),
                                       min_value=10.0)

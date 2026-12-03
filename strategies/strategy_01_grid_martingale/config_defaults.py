@@ -37,7 +37,8 @@ CFD_DEFAULTS: Dict[str, Any] = {
     "adverse_martingale": True,
     "trail_blocks_reverse": False,
     # 이긴 쪽 추격·비중 이동 반복 간격. base_interval(불리한 쪽)과 별개.
-    "winner_add_interval": 0.06,
+    # 0.08 은 횡보 상단을 너무 바짝 따라가지 않도록 0.06 보다 넓힌 값.
+    "winner_add_interval": 0.08,
 }
 
 # 기본 선물 파라미터 (TQQQ, BTC 등 USDT 무기한)
@@ -67,7 +68,7 @@ FUTURES_DEFAULTS: Dict[str, Any] = {
     "chase_adds": True,
     "adverse_martingale": True,
     "trail_blocks_reverse": False,
-    "winner_add_interval": 0.06,
+    "winner_add_interval": 0.08,
 }
 
 

@@ -158,7 +158,7 @@ def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
         "margin_mode": trading.get("margin_mode", "isolated"),
         "investment_usdt": trading.get("investment_usdt", 100.0),
         "instrument_type": trading.get("instrument_type", "futures"),
-        "direction_tf": timeframe.get("direction_tf", "15m"),
+        "direction_tf": timeframe.get("direction_tf", "5m"),
         "entry_tf": timeframe.get("entry_tf", "1m"),
         "reentry_tf": timeframe.get("reentry_tf", "5m"),
         "reentry_points": timeframe.get("reentry_points", 250),
@@ -215,7 +215,7 @@ async def engine_main() -> None:
         normalize_timeframe,
     )
 
-    direction_tf = cfg_.get("timeframe", {}).get("direction_tf", "15m")
+    direction_tf = cfg_.get("timeframe", {}).get("direction_tf", "5m")
     entry_tf = cfg_.get("timeframe", {}).get("entry_tf", "1m")
     reentry_tf = (
         normalize_timeframe(cfg_.get("timeframe", {}).get("reentry_tf"))

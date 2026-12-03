@@ -11,7 +11,7 @@ execution:
   ws_ack_timeout_sec: 2.0
 grid:
   base_interval: 0.06
-  winner_add_interval: 0.06
+  winner_add_interval: 0.08
   basket_sl: 0.15
   basket_tp: 0.05
   expand_interval: true
@@ -52,7 +52,7 @@ telegram:
   enabled: false
   notify_level: all
 timeframe:
-  direction_tf: 15m
+  direction_tf: 5m
   entry_tf: 1m
   reentry_tf: 5m
   reentry_points: 250

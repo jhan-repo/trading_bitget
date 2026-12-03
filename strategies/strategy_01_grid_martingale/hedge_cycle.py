@@ -21,6 +21,49 @@ from typing import Optional
 LOSER_ADD_BRAKE = 0.5
 
 _QTY_EPS = 1e-12
+# 최소 주문 단위의 이 배수 이하로 나누면 수수료 비중이 커서 전량으로 정리한다.
+# BTC 최소 0.0001 × 4 = 0.0004.
+MIN_PARTIAL_STEPS = 4
+
+
+def _floor_step(qty: float, step: float) -> float:
+    """수량을 거래소 단위로 내림한다. 단위를 모르면 그대로 둔다."""
+    if qty <= 0 or step <= 0:
+        return qty
+    steps = int((qty / step) + 1e-8)
+    return round(steps * step, 10)
+
+
+def partial_reduce_qty(qty: float, ratio: float, min_qty: float = 0.0) -> tuple[float, str]:
+    """부분 축소에서 실제로 닫을 수량과 사유.
+
+    사유:
+    - partial: 비율만큼만 줄인다 (단위 내림)
+    - min_order: 축소 수량이 최소 주문 미만이라 전량
+    - remain: 축소 후 잔량이 최소 주문 이하라 전량
+    - fee: 축소 수량이 최소 부분청산(최소 단위×4, BTC 0.0004) 이하라 전량
+    - skip: 닫지 않음
+
+    반토막이 0.0001 미만으로 거절되거나, 0.0001 잔량이 남아 다음 반대 진입을
+    끌어내는 경우를 막는다.
+    """
+    if qty <= _QTY_EPS or ratio <= 0:
+        return 0.0, "skip"
+    if ratio >= 1.0 - 1e-12:
+        return qty, "full"
+    step = min_qty if min_qty > 0 else 0.0
+    cut = _floor_step(qty * ratio, step)
+    remain = qty - cut
+    floor = step * MIN_PARTIAL_STEPS if step > 0 else 0.0
+    if step > 0 and cut < step - 1e-12:
+        return qty, "min_order"
+    if step > 0 and remain <= step + 1e-12:
+        return qty, "remain"
+    if floor > 0 and cut <= floor + 1e-12:
+        return qty, "fee"
+    if cut <= _QTY_EPS:
+        return qty, "min_order"
+    return cut, "partial"
 
 
 @dataclass(frozen=True)
