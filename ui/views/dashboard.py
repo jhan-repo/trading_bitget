@@ -151,6 +151,7 @@ def _render_curve(series: list, title: str, axis: str) -> None:
 
 def _render_closes(orders: list) -> None:
     closes = [o for o in orders if str(o.get("trade_side") or "") == "close"]
+    closes.sort(key=lambda row: _since(row, "created_at"), reverse=True)
     if not closes:
         return
     st.subheader("청산 체결")
@@ -228,6 +229,7 @@ if period_baskets:
 
     st.subheader("바스켓 사이클")
     df = pd.DataFrame(period_baskets)
+    df = df.sort_values("end_at", ascending=False, kind="mergesort")
     df["start_dt"] = pd.to_datetime(df["start_at"], unit="ms").dt.tz_localize("UTC").dt.tz_convert(_SEOUL).dt.strftime("%m/%d %H:%M")
     df["end_dt"] = pd.to_datetime(df["end_at"], unit="ms").dt.tz_localize("UTC").dt.tz_convert(_SEOUL).dt.strftime("%m/%d %H:%M")
     df["소요(분)"] = ((df["end_at"] - df["start_at"]) / 60_000).round(1)

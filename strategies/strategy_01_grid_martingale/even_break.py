@@ -81,6 +81,35 @@ def net_if_close(
     return 0.0
 
 
+def close_pnl_margin(notional: float) -> float:
+    """시장가 청산에 남겨 두는 손익 마진(USDT).
+
+    데모에서 조건가보다 약 0.15% 나쁘게 체결되면 장부 손익이 0 아래로 내려갔다.
+    명목의 0.40% 를 미리 두면, 그 정도 미끄러져도 체결 손익은 0 이상이다.
+    """
+    return max(0.05, abs(float(notional)) * 0.004)
+
+
+def slice_close_net(
+    side: str,
+    price: float,
+    avg_price: float,
+    full_qty: float,
+    cut_qty: float,
+    open_fee: float,
+    funding_cost: float,
+    close_fee_rate: float,
+) -> float:
+    """전량 수수료·펀딩을 청산 수량 비율로 나눈 순손익."""
+    if full_qty <= 0 or cut_qty <= 0:
+        return 0.0
+    share = min(1.0, cut_qty / full_qty)
+    return net_if_close(
+        side, price, avg_price, cut_qty,
+        open_fee * share, funding_cost * share, close_fee_rate,
+    )
+
+
 def trail_armed(move_pct: float, activate_pct: float, stored_stop: float) -> bool:
     """따라가는 스탑을 가동해도 되는지.
 

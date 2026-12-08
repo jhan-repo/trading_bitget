@@ -242,7 +242,7 @@ def test_first_adverse_fill_opens_short_at_the_first_entry_size(env) -> None:
             short_lot = strat._tracker.short_qty
             long_qty = strat._tracker.long_qty
 
-            # 더 내려도 롱 물타기는 없다. 숏이 이익이면 롱을 줄이고 숏을 늘린다.
+            # 더 내려도 롱 물타기는 없다. 숏은 늘리되, 롱은 손익 마진 위일 때만 줄인다.
             deeper = through * 0.97
             rest.price = deeper
             shared_px(deeper)
@@ -250,7 +250,7 @@ def test_first_adverse_fill_opens_short_at_the_first_entry_size(env) -> None:
             await _drain(strat)
             assert strat._tracker.long_entries == 2
             assert _open_count(rest, "long") == longs_after
-            assert strat._tracker.long_qty < long_qty
+            assert strat._tracker.long_qty == pytest.approx(long_qty)
             assert strat._tracker.short_qty > short_lot
         finally:
             strat.is_active = False

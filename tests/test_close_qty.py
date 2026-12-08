@@ -73,12 +73,22 @@ def test_scale_closes_the_dust_long_instead_of_half() -> None:
             strat._tracker.long_qty = 0.0  # type: ignore[union-attr]
 
         strat._close_side = _close  # type: ignore[method-assign]
+        # 손실 가격(59000)에서는 마진이 부족해 닫지 않는다.
         await strat._execute_scale(
             Decision(
                 action="scale", loser="long", winner="short",
                 reduce_loser=True, add_winner=False,
             ),
             59000.0,
+        )
+        assert closed == []
+        # 수수료를 덮고도 마진이 남는 가격에서만 최소 수량을 전량으로 닫는다.
+        await strat._execute_scale(
+            Decision(
+                action="scale", loser="long", winner="short",
+                reduce_loser=True, add_winner=False,
+            ),
+            61000.0,
         )
         assert closed == [("long", 0.0001)]
 

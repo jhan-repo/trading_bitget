@@ -33,12 +33,14 @@ from strategies.strategy_01_grid_martingale.reentry_move import (
 )
 from strategies.strategy_01_grid_martingale.even_break import (
     avg_exit_price,
+    close_pnl_margin,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
     price_reached_avg_exit,
     ratchet_stop,
+    slice_close_net,
     trail_armed,
 )
 from strategies.strategy_01_grid_martingale.position_stop import (
@@ -207,6 +209,10 @@ class GridMartingaleStrategy(BaseStrategy):
         self._stop_logged = {"long": 0.0, "short": 0.0}
         self._scale_level: float = 0.0
         self._scale_winner: str = ""
+        # 이 수량에서 이미 손익 마진을 넘긴 축소를 냈다. 잔량을 바로 또 자르지 않는다.
+        self._paid_close_qty = {"long": 0.0, "short": 0.0}
+        self._scale_defer_level: float = 0.0
+        self._scale_defer_side: str = ""
         self._trail_hit = {"long": False, "short": False}
         self._trail_consumed = {"long": 0.0, "short": 0.0}
         self._lock_ratio = {"long": 0.0, "short": 0.0}
@@ -305,6 +311,7 @@ class GridMartingaleStrategy(BaseStrategy):
         self._opened_ms[side] = 0
         self._rejected_limit[side] = 0.0
         self._stop_logged[side] = 0.0
+        self._paid_close_qty[side] = 0.0
         self._pending_kind[side] = ""
         self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
         # 전량이 비면 거래소 스탑도 남기지 않는다. 아이디를 지우기 전에 취소를 건다.
@@ -2135,6 +2142,80 @@ class GridMartingaleStrategy(BaseStrategy):
             side, price, self._avg(side), self._qty(side), fee, funding, self.taker_fee_rate,
         )
 
+    def _slice_net(self, side: str, price: float, cut: float) -> float:
+        if side == "long":
+            fee, funding = self._long_open_fee, self._long_funding
+        else:
+            fee, funding = self._short_open_fee, self._short_funding
+        return slice_close_net(
+            side, price, self._avg(side), self._qty(side), cut,
+            fee, funding, self.taker_fee_rate,
+        )
+
+    def _scale_cut(self, side: str) -> tuple[float, float, str]:
+        qty = self._qty(side)
+        cut, why = partial_reduce_qty(qty, self.partial_close_ratio, self._order_qty_unit())
+        return qty, cut, why
+
+    async def _try_reduce_loser(self, loser: str, price: float) -> str:
+        """진 쪽 축소. 반환: closed / wait / held.
+
+        지금 가격의 순손익이 마진(명목의 0.40%) 미만이면 시장가로 닫지 않는다.
+        그 아래로 체결되면 손익이 -0.7~-0.9 로 남는다.
+        """
+        if loser not in ("long", "short") or price <= 0:
+            return "held"
+        qty, cut, why = self._scale_cut(loser)
+        if cut <= 0 or qty <= 0:
+            return "held"
+        if qty <= float(self._paid_close_qty.get(loser, 0.0)) + 1e-12:
+            return "held"
+        net = self._slice_net(loser, price, cut)
+        margin = close_pnl_margin(price * cut)
+        if net < margin:
+            return "wait"
+        if why == "partial":
+            async_logger.info(
+                f"[{self.symbol}] 비중 이동 — {loser} {cut:.6f} 축소 "
+                f"(비율 {self.partial_close_ratio:.2f}, 보유 {qty:.6f}, "
+                f"예상손익 {net:+.4f}, 마진 {margin:.4f})",
+                "Strategy01",
+            )
+        else:
+            async_logger.info(
+                f"[{self.symbol}] 비중 이동 — {loser} 전량 {cut:.6f} 청산 "
+                f"({_REDUCE_REASON_KO.get(why, why)}, "
+                f"비율 {self.partial_close_ratio:.2f} 로는 {qty * self.partial_close_ratio:.6f}, "
+                f"예상손익 {net:+.4f}, 마진 {margin:.4f})",
+                "Strategy01",
+            )
+        self._paid_close_qty[loser] = qty
+        await self._close_side(loser, cut, price)
+        if self._qty(loser) >= qty - 1e-12:
+            self._paid_close_qty[loser] = 0.0
+        return "closed"
+
+    def _log_scale_defer(self, loser: str, price: float) -> None:
+        level = self._scale_level
+        if (
+            self._scale_defer_side == loser
+            and abs(self._scale_defer_level - level) <= max(abs(level) * 1e-8, 1e-6)
+        ):
+            return
+        self._scale_defer_side = loser
+        self._scale_defer_level = level
+        _qty, cut, _why = self._scale_cut(loser)
+        if cut <= 0:
+            return
+        net = self._slice_net(loser, price, cut)
+        margin = close_pnl_margin(price * cut)
+        async_logger.info(
+            f"[{self.symbol}] 비중 이동 — {loser} 축소 보류. "
+            f"지금 닫으면 손익 {net:+.4f}, 마진 {margin:.4f} 이상일 때 닫습니다 "
+            f"(가격 {price:.4f})",
+            "Strategy01",
+        )
+
     def _est_margin(self, side: str, price: float) -> float:
         qty = self._qty(side)
         px = price if price > 0 else self._avg(side)
@@ -2415,6 +2496,9 @@ class GridMartingaleStrategy(BaseStrategy):
         else:
             self._scale_level = 0.0
             self._scale_winner = ""
+        if pre_d.shift_active and pre_d.loser in ("long", "short"):
+            if await self._try_reduce_loser(pre_d.loser, price) == "closed":
+                return
         decision = decide(self._view(price, combined, scale_hit=self._scale_price_hit(price)))
         self._publish_cycle(price, combined, decision)
 
@@ -2462,23 +2546,8 @@ class GridMartingaleStrategy(BaseStrategy):
         try:
             if decision.reduce_loser and decision.loser in ("long", "short"):
                 loser = decision.loser
-                qty = self._qty(loser)
-                cut, why = partial_reduce_qty(qty, self.partial_close_ratio, self._order_qty_unit())
-                if cut > 0 and why == "partial":
-                    async_logger.info(
-                        f"[{self.symbol}] 비중 이동 — {loser} {cut:.6f} 축소 "
-                        f"(비율 {self.partial_close_ratio:.2f}, 보유 {qty:.6f})",
-                        "Strategy01",
-                    )
-                    await self._close_side(loser, cut, price)
-                elif cut > 0:
-                    async_logger.info(
-                        f"[{self.symbol}] 비중 이동 — {loser} 전량 {cut:.6f} 청산 "
-                        f"({_REDUCE_REASON_KO.get(why, why)}, "
-                        f"비율 {self.partial_close_ratio:.2f} 로는 {qty * self.partial_close_ratio:.6f})",
-                        "Strategy01",
-                    )
-                    await self._close_side(loser, cut, price)
+                if await self._try_reduce_loser(loser, price) == "wait":
+                    self._log_scale_defer(loser, price)
             add = decision.add_winner
             winner = decision.winner
             if add and winner in ("long", "short") and self._leader and winner != self._leader and self._risk:

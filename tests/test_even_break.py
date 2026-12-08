@@ -3,6 +3,7 @@ import pytest
 
 from strategies.strategy_01_grid_martingale.even_break import (
     avg_exit_price,
+    close_pnl_margin,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
@@ -10,6 +11,7 @@ from strategies.strategy_01_grid_martingale.even_break import (
     price_reached_avg_exit,
     protects_even_break,
     ratchet_stop,
+    slice_close_net,
 )
 
 
@@ -43,6 +45,29 @@ def test_seventy_percent_trail_is_measured_back_from_the_high() -> None:
     held, closed = ratchet_stop("long", 60000.0, 62000.0, 61400.0, stop, 0.70, 0.0)
     assert held == pytest.approx(61400.0)
     assert closed is True
+
+
+def test_demo_scale_close_needs_more_than_the_fill_loss() -> None:
+    """2026-12-08 11:09 숏 축소. 체결 손익 -0.78 은 마진 아래라 닫지 않는다."""
+    qty = 0.0046
+    cut = 0.0023
+    avg = (0.0021 * 46770.0 + 0.0025 * 47123.6) / qty
+    fee = 0.039287 + 0.047124
+    price = 47280.7
+    net = slice_close_net("short", price, avg, qty, cut, fee, 0.0, 0.0006)
+    margin = close_pnl_margin(price * cut)
+    assert net < -0.7
+    assert net < margin
+    # 평균 아래, 수수료와 마진을 넘긴 가격이면 손익이 0 이상이다.
+    better = avg * (1.0 - 0.006)
+    paid = slice_close_net("short", better, avg, qty, cut, fee, 0.0, 0.0006)
+    assert paid >= close_pnl_margin(better * cut)
+    assert paid > 0
+
+
+def test_close_margin_covers_a_fifteenth_of_a_percent_slip() -> None:
+    notional = 47280.7 * 0.0023
+    assert close_pnl_margin(notional) > notional * 0.0015
 
 
 def test_long_even_break_sits_above_average_after_fees() -> None:
