@@ -91,6 +91,26 @@ def test_plan_does_not_rest_a_new_stop_already_through_the_market() -> None:
         "long", 60117.0, 60100.0, 1.0, 60000.0, 60048.0, None,
         eps=0.01, creep=6.0,
     ) == "keep"
+    # 이미 걸린 스탑을 현재가 너머로 옮기면 25586 이 반복된다. 그대로 둔다.
+    working = WorkingStop("slL", 46550.7, qty=0.0027, avg=45834.0, even_break=45871.0)
+    assert plan_exchange_stop(
+        "long", 46825.6, 46821.4, 0.0029, 46362.0, 46404.0, working,
+        eps=0.005, creep=4.6,
+    ) == "keep"
+    short = WorkingStop("slS", 47000.0, qty=0.01, avg=47200.0, even_break=47150.0)
+    assert plan_exchange_stop(
+        "short", 46800.0, 46810.0, 0.01, 47200.0, 47150.0, short,
+        eps=0.005, creep=4.6,
+    ) == "keep"
+
+
+def test_plan_keeps_the_same_exchange_tick_when_identity_shifts() -> None:
+    """호가가 같으면 평단·본전이 조금 달라도 수정하지 않는다."""
+    working = WorkingStop("slL", 46825.6, qty=0.0029, avg=46362.0, even_break=46404.0)
+    assert plan_exchange_stop(
+        "long", 46825.6, 46840.0, 0.0029, 46362.0166, 46404.0725, working,
+        eps=0.0005, creep=4.6,
+    ) == "keep"
 
 
 class _StopEx:
@@ -115,6 +135,32 @@ def _rest(round_up: bool = True) -> tuple[BitgetRest, _StopEx]:
     rest._exchange = ex  # type: ignore[assignment]
     rest.margin_mode = "isolated"
     return rest, ex
+
+
+def test_stop_trigger_price_uses_the_exchange_tick() -> None:
+    rest, _ = _rest(round_up=False)
+    # BTC 호가는 0.1. 46825.6368 은 거래소에서 46825.6 이다.
+    assert rest.stop_trigger_price(
+        "BTC/USDT:USDT", "long", 46825.6368, 46404.0725,
+    ) == 46825.6
+
+
+def test_modify_stop_treats_the_same_tick_as_success() -> None:
+    rest, ex = _rest(round_up=False)
+
+    async def modify(body: Dict[str, Any]) -> Dict[str, Any]:
+        ex.bodies.append(body)
+        raise RuntimeError(
+            'bitget {"code":"25600","msg":"No changes made to the TP/SL order"}'
+        )
+
+    ex.privateUtaPostV3TradeModifyStrategyOrder = modify  # type: ignore[attr-defined]
+    ok = asyncio.run(rest.modify_position_stop(
+        "BTC/USDT:USDT", "sl1", 46825.6368, "tb_slx",
+        hold_side="long", even_break=46404.0725,
+    ))
+    assert ok is True
+    assert ex.bodies[0]["stopLoss"] == "46825.6"
 
 
 def test_place_stop_is_reduce_only_hedge_isolated_and_not_past_breakeven() -> None:
@@ -218,6 +264,68 @@ def _armed_config(rest: StopRest) -> Dict[str, Any]:
     cfg["grid"]["trail_keep_large"] = 0.75
     cfg["grid"]["taker_fee_rate"] = 0.0006
     return cfg
+
+
+def test_schedule_skips_modify_when_the_bitget_tick_is_unchanged() -> None:
+    rest = StopRest()
+
+    def snap(symbol: str, side: str, price: float, even_break: float = 0.0) -> float:
+        return math.floor(float(price) * 10 + 1e-9) / 10.0
+
+    rest.stop_trigger_price = snap  # type: ignore[attr-defined]
+    strat = GridMartingaleStrategy(_armed_config(rest))
+    strat._rest = rest
+    strat._ex_stop["long"] = {
+        "order_id": "sl-long",
+        "client_oid": "tb_slx",
+        "price": 46825.6,
+        "qty": 0.0029,
+        "avg": 46362.0,
+        "even_break": 46404.0,
+    }
+    strat._schedule_exchange_stop(
+        "long", 46825.6368, 0.0029, 46362.0166, 46404.0725, 46840.0,
+    )
+    assert rest.modified == []
+    assert rest.placed == []
+
+
+def test_unchanged_stop_modify_is_remembered_without_retry() -> None:
+    async def scenario() -> None:
+        rest = StopRest()
+
+        async def modify(symbol, order_id, trigger_price, client_oid="",
+                         hold_side="", even_break=0.0):
+            rest.modified.append(trigger_price)
+            raise RuntimeError(
+                'bitget {"code":"25600","msg":"No changes made to the TP/SL order; '
+                'please modify before submitting"}'
+            )
+
+        rest.modify_position_stop = modify  # type: ignore[method-assign]
+        strat = GridMartingaleStrategy(_armed_config(rest))
+        strat._rest = rest
+        strat._ex_stop["long"] = {
+            "order_id": "sl-long",
+            "client_oid": "tb_slx",
+            "price": 46550.7,
+            "qty": 0.0027,
+            "avg": 45834.0,
+            "even_break": 45871.0,
+        }
+        await strat._apply_exchange_stop(
+            "long", "modify", 46825.6, 0.0029, 46362.0166, 46404.0725,
+        )
+        assert strat._ex_stop["long"]["price"] == 46825.6
+        assert strat._stop_next_try["long"] == 0.0
+        assert strat._stop_busy["long"] is False
+
+        strat._schedule_exchange_stop(
+            "long", 46825.6, 0.0029, 46362.0166, 46404.0725, 46840.0,
+        )
+        assert len(rest.modified) == 1
+
+    asyncio.run(scenario())
 
 
 async def _quiet(strat: GridMartingaleStrategy) -> None:

@@ -40,6 +40,12 @@ def _strategy_order_missing(exc: BaseException) -> bool:
     return "25575" in text or "strategy ID could not be found" in text
 
 
+def _stop_order_unchanged(exc: BaseException) -> bool:
+    """Bitget 25600. 제출한 발동가가 이미 걸려 있는 스탑과 같다."""
+    text = str(exc)
+    return "25600" in text or "No changes made" in text
+
+
 class BitgetRest:
     def __init__(self, api_key: str, secret: str, passphrase: str,
                  demo: bool = False, margin_mode: str = "isolated"):
@@ -649,6 +655,16 @@ class BitgetRest:
             span *= 2
         return text
 
+    def stop_trigger_price(self, symbol: str, hold_side: str, price: float,
+                           even_break: float = 0.0) -> float:
+        """거래소에 실리는 스탑 발동가. 호가 단위로 맞춘 숫자."""
+        if price <= 0:
+            return 0.0
+        try:
+            return float(self._trigger_text(symbol, hold_side, price, even_break))
+        except (TypeError, ValueError):
+            return float(price)
+
     @staticmethod
     def _strategy_rows(payload: Any) -> List[Dict[str, Any]]:
         if isinstance(payload, list):
@@ -734,7 +750,15 @@ class BitgetRest:
             body["orderId"] = order_id
         if client_oid:
             body["clientOid"] = client_oid
-        res = await post(body)
+        try:
+            res = await post(body)
+        except Exception as exc:
+            # 25600: 호가로 맞춘 발동가가 이미 걸려 있다. 실패가 아니다.
+            if _stop_order_unchanged(exc):
+                return True
+            raise
+        if isinstance(res, dict) and str(res.get("code") or "") == "25600":
+            return True
         self._check_strategy(res, "포지션 스탑 수정")
         return True
 

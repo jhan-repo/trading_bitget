@@ -91,6 +91,12 @@ _GRID_RETRY_SEC = 0.5
 _GRID_MAKER_TIMEOUT_SEC = 2.0
 # 거래소 스탑 수정이 거절되면 틱마다 다시 두드리지 않는다.
 _STOP_RETRY_SEC = 1.0
+
+
+def _exchange_stop_unchanged(exc: BaseException) -> bool:
+    """Bitget 25600. 호가로 맞춘 발동가가 이미 걸려 있는 스탑과 같다."""
+    text = str(exc)
+    return "25600" in text or "No changes made" in text
 # 평균+설정%에 닿으면 이 비율만 먼저 익절하고, 잔량은 본전·트레일링으로 남긴다.
 _AVG_EXIT_PARTIAL = 0.5
 _REDUCE_REASON_KO = {
@@ -1553,12 +1559,13 @@ class GridMartingaleStrategy(BaseStrategy):
         even_break: float,
         market: float,
     ) -> None:
-        """거래소 스탑을 걸거나 더 이익인 가격으로만 고친다. 같은 가격이면 아무것도 안 한다."""
+        """거래소 스탑을 걸거나 더 이익인 가격으로만 고친다. 같은 호가면 아무것도 안 한다."""
         if side not in ("long", "short"):
             return
         rest = getattr(self, "_rest", None)
         if rest is None or not hasattr(rest, "place_position_stop"):
             return
+        desired = self._exchange_stop_price(side, desired, even_break)
         info = self._ex_stop.get(side) or self._blank_ex_stop()
         working: Optional[WorkingStop] = None
         if info.get("order_id") and float(info.get("price") or 0) > 0:
@@ -1662,6 +1669,14 @@ class GridMartingaleStrategy(BaseStrategy):
                     "Strategy01",
                 )
         except Exception as exc:
+            if action == "modify" and _exchange_stop_unchanged(exc):
+                info = self._ex_stop.get(side) or {}
+                self._remember_exchange_stop(
+                    side, str(info.get("order_id") or ""),
+                    str(info.get("client_oid") or ""),
+                    desired, qty, avg, even_break,
+                )
+                return
             async_logger.warning(
                 f"[{self.symbol}] {side} 거래소 스탑 {action} 실패: {exc}",
                 "Strategy01",
@@ -1669,6 +1684,18 @@ class GridMartingaleStrategy(BaseStrategy):
             self._stop_next_try[side] = time.time() + _STOP_RETRY_SEC
         finally:
             self._stop_busy[side] = False
+
+    def _exchange_stop_price(self, side: str, price: float, even_break: float) -> float:
+        """Bitget 호가 단위로 맞춘 스탑 발동가. 맞출 수 없으면 계산값 그대로."""
+        rest = getattr(self, "_rest", None)
+        snap = getattr(rest, "stop_trigger_price", None)
+        if snap is None or price <= 0:
+            return price
+        try:
+            snapped = float(snap(self.symbol, side, price, even_break))
+        except (TypeError, ValueError):
+            return price
+        return snapped if snapped > 0 else price
 
     def _remember_exchange_stop(
         self,

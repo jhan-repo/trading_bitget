@@ -68,6 +68,8 @@ def plan_exchange_stop(
     creep 보다 작은 고점 갱신으로는 주문을 고치지 않는다.
     평균가·본전·수량이 바뀌었거나, 걸려 있는 가격이 이미 본전 손실 쪽이면
     creep 을 기다리지 않고 더 이익인 가격으로 당긴다.
+    desired 는 거래소 호가로 맞춘 값이다. 시장이 이미 그 가격에 닿았으면
+    수정하지 않는다. 롱 발동가는 현재가보다 낮고, 숏 발동가는 높아야 한다.
     """
     if side not in ("long", "short"):
         return "keep"
@@ -78,9 +80,10 @@ def plan_exchange_stop(
         if has and _on_loss_side(side, working.price, even_break, eps):
             return "cancel"
         return "keep"
+    # 이미 닿은 발동가로 걸거나 고치면 Bitget 이 25586 으로 거절하고, 그 요청이 반복된다.
+    if _reached(side, market, desired):
+        return "keep"
     if not has:
-        if _reached(side, market, desired):
-            return "keep"
         return "place"
     if not _tighter(side, desired, working.price, eps):
         return "keep"
