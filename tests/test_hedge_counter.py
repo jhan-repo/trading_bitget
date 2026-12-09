@@ -50,13 +50,21 @@ def test_counter_is_skipped_when_already_hedged_paused_or_disabled() -> None:
     assert _counter(other_enabled=False) == ""
 
 
-def test_counter_is_only_the_first_base_interval_add() -> None:
+def test_counter_is_the_first_loss_add_even_after_a_chase() -> None:
+    """추격이 먼저 체결돼 진입 횟수가 2여도, 첫 손실 물타기면 반대를 연다."""
     assert _counter(entries_before=0) == ""
-    assert _counter(entries_before=2) == ""
+    assert _counter(entries_before=2, adverse_before=0) == "short"
+    assert _counter(
+        filled_side="short", entries_before=2, adverse_before=0,
+        short_margin=10.0, long_margin=0.0,
+    ) == "long"
+    assert _counter(entries_before=2, adverse_before=1) == ""
     assert _counter(fill_kind="chase") == ""
     assert _counter(fill_kind="") == ""
-    assert _counter(at_base_interval=False) == ""
-    assert first_base_adverse_fill("long", 2, "adverse", True) is False
+    # 간격이 기본이 아니어도 첫 손실 물타기면 연다.
+    assert _counter(at_base_interval=False) == "short"
+    assert first_base_adverse_fill("long", 2, "adverse", True, 0) is True
+    assert first_base_adverse_fill("long", 2, "adverse", True, 1) is False
 
 
 def test_counter_respects_the_margin_limit() -> None:
@@ -252,6 +260,63 @@ def test_first_adverse_fill_opens_short_at_the_first_entry_size(env) -> None:
             assert _open_count(rest, "long") == longs_after
             assert strat._tracker.long_qty == pytest.approx(long_qty)
             assert strat._tracker.short_qty > short_lot
+        finally:
+            strat.is_active = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_short_rises_into_first_loss_add_opens_long_despite_pullback(env) -> None:
+    """숏 진입 뒤 하락 추격이 먼저 체결돼도, 이후 상승한 첫 물타기는 롱을 연다.
+
+    방향봉이 상승 눌림(warning)이고 stop_reverse_on_trend 가 켜져 있어도 같다.
+    """
+    async def scenario() -> None:
+        await db.init(str(env / "hedge-short-counter.db"))
+        rest = FakeRest()
+        rest.price = 46_650.0
+        strat = GridMartingaleStrategy(_hedge_config(rest, stop_reverse_on_trend=True))
+        task = asyncio.create_task(strat.start())
+        try:
+            await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
+            from ui import state as shared
+            from strategies.strategy_01_grid_martingale.trend_detector import (
+                ReverseStage, TrendState,
+            )
+            shared.update_state(cmd_start_short=True, last_price=46_650.0)
+            await _wait_for(lambda: strat._tracker is not None and strat._tracker.short_qty > 0)
+            assert strat._tracker is not None
+            shared_px(rest.price)
+            await strat.on_ticker(rest.price, 1)
+            await _drain(strat)
+
+            # 가격이 먼저 내려 이익 방향 추격이 체결된다. 이때는 롱을 열지 않는다.
+            # 레벨을 0.3%보다 멀리 지나야 지정가 대신 시장가로 체결된다.
+            chase = strat._chase_level("short") * (1.0 - 0.004)
+            assert chase > 0
+            rest.price = chase
+            shared_px(chase)
+            await strat.on_ticker(chase, 2)
+            await _drain(strat)
+            assert strat._tracker.short_entries >= 2
+            assert strat._tracker.long_qty == 0
+
+            # 그 다음 가격이 올라 첫 손실 물타기가 체결된다. 눌림·추세 차단과 무관하게 롱.
+            strat.stop_reverse_on_trend = True
+            assert strat._trend_detector is not None
+            strat._trend_detector._trend = TrendState.BULLISH
+            strat._trend_detector._reverse_stage = ReverseStage.WARNING
+            adverse = strat._tracker.short_avg_price * (1.0 + 0.06 / 10.0) + 5.0
+            rest.price = adverse
+            shared_px(adverse)
+            await strat.on_ticker(adverse, 3)
+            await _drain(strat)
+            assert strat._tracker.long_qty == pytest.approx(strat._get_lot(1, adverse))
+            assert strat._tracker.long_entries == 1
+            assert strat._adverse_fills["short"] >= 1
         finally:
             strat.is_active = False
             task.cancel()

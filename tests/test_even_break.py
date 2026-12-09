@@ -3,11 +3,13 @@ import pytest
 
 from strategies.strategy_01_grid_martingale.even_break import (
     avg_exit_price,
+    clamp_profit_floor,
     close_pnl_margin,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
+    net_target_price,
     price_reached_avg_exit,
     protects_even_break,
     ratchet_stop,
@@ -34,6 +36,28 @@ def test_avg_exit_is_one_percent_beyond_the_average() -> None:
     assert price_reached_avg_exit("long", long_exit + 1, long_exit)
     assert price_reached_avg_exit("short", short_exit, short_exit)
     assert not price_reached_avg_exit("short", avg, short_exit)
+
+
+def test_net_target_price_includes_entry_and_exit_fees() -> None:
+    """1% 순익 가격은 평균+1%보다 수수료만큼 더 유리한 쪽이다."""
+    avg, qty, fee, rate = 47000.0, 0.02, 0.4, 0.0006
+    target = avg * qty * 0.01
+    long_px = net_target_price("long", avg, qty, fee, 0.0, rate, target)
+    short_px = net_target_price("short", avg, qty, fee, 0.0, rate, target)
+    assert long_px > avg * 1.01
+    assert short_px < avg * 0.99
+    assert net_if_close("long", long_px, avg, qty, fee, 0.0, rate) == pytest.approx(target)
+    assert net_if_close("short", short_px, avg, qty, fee, 0.0, rate) == pytest.approx(target)
+    assert net_target_price("long", avg, qty, fee, 0.0, rate, 0.0) == pytest.approx(
+        even_break_price("long", avg, qty, fee, 0.0, rate)
+    )
+
+
+def test_profit_floor_does_not_sit_on_the_loss_side_of_even_break() -> None:
+    assert clamp_profit_floor("long", 99.0, 100.5) == 100.5
+    assert clamp_profit_floor("long", 101.0, 100.5) == 101.0
+    assert clamp_profit_floor("short", 101.0, 99.4) == 99.4
+    assert clamp_profit_floor("short", 98.0, 99.4) == 98.0
 
 
 def test_seventy_percent_trail_is_measured_back_from_the_high() -> None:

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from strategies.strategy_01_grid_martingale.hedge_cycle import Decision, partial_reduce_qty
 from tests.test_scale_entry_bar import _booked_long
 
@@ -122,7 +124,8 @@ def test_avg_plus_one_banks_half_and_trails_the_rest() -> None:
             strat._tracker.long_qty = round(strat._tracker.long_qty - qty, 10)  # type: ignore[union-attr]
 
         strat._close_side = _close  # type: ignore[method-assign]
-        price = 60000.0 * 1.01
+        price = strat._avg_exit_of("long")
+        assert price > 60000.0 * 1.01
         assert await strat._close_avg_exit(price) is True
         assert closed == [0.0024]
         assert strat._tracker.long_qty == 0.0025
@@ -160,8 +163,54 @@ def test_avg_plus_one_full_closes_a_min_size_position() -> None:
             strat._tracker.long_qty = 0.0  # type: ignore[union-attr]
 
         strat._close_side = _close  # type: ignore[method-assign]
-        assert await strat._close_avg_exit(60000.0 * 1.01) is True
+        assert await strat._close_avg_exit(strat._avg_exit_of("long")) is True
         assert closed == [0.0001]
         assert strat._avg_exit_banked["long"] is False
 
     asyncio.run(run())
+
+
+def test_half_exit_waits_for_fee_adjusted_net_and_minimum() -> None:
+    """평균+1% 가격만으로는 부족하고, 순익이 최소 목표 이상인 가격에서만 닫는다."""
+    async def run() -> None:
+        strat = _booked_long()
+        strat.avg_exit_profit_pct = 0.01
+        strat.min_net_profit_usdt = 3.0
+        strat.taker_fee_rate = 0.0006
+        strat._long_open_fee = 0.5
+        assert strat._tracker is not None
+        strat._tracker.long_qty = 0.01
+        strat._tracker.long_avg_price = 60000.0
+        closed: list[float] = []
+
+        async def _close(side: str, qty: float, price: float) -> None:
+            closed.append(qty)
+            strat._tracker.long_qty = round(strat._tracker.long_qty - qty, 10)  # type: ignore[union-attr]
+
+        strat._close_side = _close  # type: ignore[method-assign]
+        assert await strat._close_avg_exit(60000.0 * 1.01) is False
+        assert closed == []
+        target = strat._avg_exit_of("long")
+        assert target > 60000.0 * 1.01
+        assert target >= strat._even_break_of("long")
+        assert await strat._close_avg_exit(target) is True
+        assert closed
+
+    asyncio.run(run())
+
+
+def test_combined_pnl_subtracts_paid_fees_and_future_taker() -> None:
+    strat = _booked_long()
+    from strategies.strategy_01_grid_martingale.basket_manager import BasketManager
+    strat._basket = BasketManager("BTC/USDT:USDT")
+    strat._basket.realized_pnl = 1.2
+    strat._basket.total_fee = 0.8
+    strat.taker_fee_rate = 0.0006
+    assert strat._tracker is not None
+    strat._tracker.long_qty = 0.01
+    strat._tracker.short_qty = 0.0
+    gross_unreal = 0.5
+    price = 60000.0
+    net = strat._combined_pnl(gross_unreal, price)
+    close_fee = 0.01 * price * 0.0006
+    assert net == pytest.approx(1.2 - 0.8 + gross_unreal - close_fee)

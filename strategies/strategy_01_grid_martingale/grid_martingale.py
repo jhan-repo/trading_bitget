@@ -32,12 +32,13 @@ from strategies.strategy_01_grid_martingale.reentry_move import (
     wait_text,
 )
 from strategies.strategy_01_grid_martingale.even_break import (
-    avg_exit_price,
+    clamp_profit_floor,
     close_pnl_margin,
     even_break_price,
     extreme_cleared_even_break,
     lock_ratio_for_move,
     net_if_close,
+    net_target_price,
     price_reached_avg_exit,
     ratchet_stop,
     slice_close_net,
@@ -93,6 +94,8 @@ _GRID_RETRY_SEC = 0.5
 _GRID_MAKER_TIMEOUT_SEC = 2.0
 # 거래소 스탑 수정이 거절되면 틱마다 다시 두드리지 않는다.
 _STOP_RETRY_SEC = 1.0
+# 거래소 마진 모드를 설정과 맞추는 주기(초).
+_MARGIN_CHECK_SEC = 60.0
 
 
 def _exchange_stop_unchanged(exc: BaseException) -> bool:
@@ -124,6 +127,9 @@ class GridMartingaleStrategy(BaseStrategy):
 
         self.symbol: str = config["symbol"]
         self.leverage: int = int(config.get("leverage", 10))
+        self.margin_mode: str = shared.normalize_margin_mode(
+            config.get("margin_mode", "isolated")
+        ) or "isolated"
         self.investment: float = float(config.get("investment_usdt", 100.0))
         self.initial_direction: str = ""
         self._awaiting_entry: bool = True
@@ -174,10 +180,14 @@ class GridMartingaleStrategy(BaseStrategy):
         self.trail_activate_pct: float = float(
             g.get("trail_activate_pct", defaults["trail_activate_pct"])
         )
-        # 평균가 대비 청산 비율. 0.01 이면 롱은 평균×1.01, 숏은 평균×0.99.
-        # 그 가격에서는 절반만 익절하고, 잔량은 본전·트레일링으로 남긴다.
+        # 평균 명목 대비 순익 비율. 0.01 이면 절반을 닫을 때 수수료를 뺀 순익이
+        # 그 수량의 1% 이상이 되는 가격이다. 0 이면 끄고 따라가는 스탑만 쓴다.
         self.avg_exit_profit_pct: float = float(
             g.get("avg_exit_profit_pct", defaults["avg_exit_profit_pct"])
+        )
+        # 절반 익절은 이 금액(USDT) 이상의 순익일 때만. 0 이면 비율 목표만 본다.
+        self.min_net_profit_usdt: float = float(
+            g.get("min_net_profit_usdt", defaults.get("min_net_profit_usdt", 0.0)) or 0.0
         )
         self.chase_adds: bool = bool(g.get("chase_adds", defaults["chase_adds"]))
         self.adverse_martingale: bool = bool(
@@ -224,8 +234,12 @@ class GridMartingaleStrategy(BaseStrategy):
             "short": {"price": 0.0, "qty": 0.0, "kind": "", "status": ""},
         }
         self._pending_kind = {"long": "", "short": ""}
+        # 방향별 손실 물타기 체결 수. 추격(이익) 체결은 세지 않는다.
+        self._adverse_fills = {"long": 0, "short": 0}
         # 첫 물타기 직후 반대 진입을 넣는 중. 그 체결이 다시 반대를 열지 않게 한다.
         self._counter_busy: bool = False
+        self._next_margin_check = time.time() + _MARGIN_CHECK_SEC
+        self._avg_exit_wait_logged = {"long": 0.0, "short": 0.0}
         self._reset_trail_book()
 
         # 추세 판단 파라미터
@@ -313,6 +327,8 @@ class GridMartingaleStrategy(BaseStrategy):
         self._stop_logged[side] = 0.0
         self._paid_close_qty[side] = 0.0
         self._pending_kind[side] = ""
+        self._adverse_fills[side] = 0
+        self._avg_exit_wait_logged[side] = 0.0
         self._resting[side] = {"price": 0.0, "qty": 0.0, "kind": "", "status": ""}
         # 전량이 비면 거래소 스탑도 남기지 않는다. 아이디를 지우기 전에 취소를 건다.
         if self._ex_stop.get(side, {}).get("order_id"):
@@ -612,6 +628,9 @@ class GridMartingaleStrategy(BaseStrategy):
                     self._next_sync_at = now + _SYNC_INTERVAL_SEC
                     self._sync_busy = True
                     self._spawn(self._periodic_sync())
+                if now >= self._next_margin_check:
+                    self._next_margin_check = now + _MARGIN_CHECK_SEC
+                    await self._reconcile_margin_mode()
             except Exception as exc:
                 async_logger.error(f"명령 처리 오류: {exc}", "Strategy01")
                 shared.set_error(f"명령 처리 오류: {exc}")
@@ -700,19 +719,45 @@ class GridMartingaleStrategy(BaseStrategy):
         if self._short_grid is not None:
             self._short_grid.leverage = self.leverage
 
-    async def _apply_margin_mode(self, mm: str) -> bool:
-        """매매 페이지에서 고른 마진 모드와 레버리지를 거래소에 적용하고 실제 값으로 확인한다."""
+    async def _reconcile_margin_mode(self) -> None:
+        """계정 조회값과 관계없이 주문에 실을 마진 모드를 요청값으로 유지한다."""
         rest = self._rest
-        fetch = getattr(rest, "fetch_margin_mode", None)
+        if rest is None or not self.margin_mode:
+            return
+        set_mm = getattr(rest, "set_margin_mode", None)
+        if set_mm is None:
+            return
+        try:
+            await set_mm(self.symbol, self.margin_mode)
+        except Exception as exc:
+            async_logger.warning(
+                f"[{self.symbol}] 주문 마진 모드 유지 실패: {exc}", "Strategy01",
+            )
+            return
+        shared.update_state(margin_mode=self.margin_mode)
+
+    async def _apply_margin_mode(self, mm: str) -> bool:
+        """주문 marginMode 를 요청값으로 고정하고 진입을 진행한다.
+
+        계정 심볼 설정이 다른 값으로 남아 있어도 진입을 막지 않는다.
+        레버리지 요청이 거절된 경우에만 진입을 멈춘다.
+        """
+        self.margin_mode = mm
+        rest = self._rest
         label = "격리(isolated)" if mm == "isolated" else "교차(cross)"
         lev_ok = True
+        after = None
         try:
+            if hasattr(rest, "margin_mode"):
+                rest.margin_mode = mm
             if hasattr(rest, "set_margin_mode"):
                 await rest.set_margin_mode(self.symbol, mm)
             if hasattr(rest, "set_leverage"):
                 lev_ok = await rest.set_leverage(self.symbol, self.leverage, mm)
                 lev_ok = lev_ok is not False
-            after = await fetch(self.symbol) if fetch else None
+            fetch = getattr(rest, "fetch_margin_mode", None)
+            if fetch is not None:
+                after = await fetch(self.symbol)
         except Exception as exc:
             msg = f"[{self.symbol}] 마진 모드 {label} 설정 실패: {exc}"
             async_logger.error(msg, "Strategy01")
@@ -723,17 +768,18 @@ class GridMartingaleStrategy(BaseStrategy):
                    "로그의 Bitget 응답을 확인하세요. 포지션이 없어도 요청 형식이 맞지 않으면 거절됩니다.")
             async_logger.error(msg, "Strategy01")
             shared.set_error(msg)
-            if after:
-                shared.update_state(margin_mode=after)
             return False
+        shared.update_state(margin_mode=mm, leverage=self.leverage)
         if after and after != mm:
             async_logger.warning(
-                f"[{self.symbol}] 레버리지 요청은 성공했지만 심볼 설정은 아직 {after} 입니다. "
-                f"주문에는 {label} 를 실어 진입합니다.",
+                f"[{self.symbol}] 계정 마진 설정은 {after} 입니다. 주문은 요청한 {label}로 접수합니다.",
                 "Strategy01",
             )
-        shared.update_state(margin_mode=after or mm, leverage=self.leverage)
-        async_logger.info(f"[{self.symbol}] 마진 모드 {label} 적용 (레버리지 {self.leverage}x)", "Strategy01")
+        else:
+            async_logger.info(
+                f"[{self.symbol}] 마진 모드 {label} 적용 (레버리지 {self.leverage}x)",
+                "Strategy01",
+            )
         return True
 
     async def _begin_entry(self, direction: str) -> None:
@@ -1276,19 +1322,32 @@ class GridMartingaleStrategy(BaseStrategy):
             await self._maybe_start_new_cycle()
         elif trade_side == "open" and hold_side in ("long", "short") and price > 0:
             await self._maybe_open_counter(hold_side, entries_before, add_kind, price)
+            if add_kind == "adverse":
+                self._adverse_fills[hold_side] = int(self._adverse_fills.get(hold_side, 0)) + 1
 
-    def _add_uses_base_interval(self, entry_no: int) -> bool:
-        """그 회차 추가 간격이 기본 간격인가. 확대가 붙은 칸은 아니다."""
-        if entry_no < 1 or self.base_interval <= 0:
+    def _first_loss_add_due(self, side: str) -> bool:
+        """한쪽만 있고, 그 방향의 손실 물타기가 아직 없으면 첫 물타기를 남겨 둔다.
+
+        방향봉 추세·눌림·stop_reverse_on_trend 와 상관없이 그 체결이 반대를 연다.
+        """
+        if side not in ("long", "short"):
             return False
-        gap = abs(self._get_interval_pct(entry_no) - float(self.base_interval))
-        return gap <= max(1e-9, abs(float(self.base_interval)) * 1e-6)
+        other = "short" if side == "long" else "long"
+        if self._qty(side) <= 0 or self._qty(other) > 1e-12:
+            return False
+        if int(self._adverse_fills.get(side, 0)) > 0:
+            return False
+        if shared.get_state().is_paused:
+            return False
+        return self.use_short if other == "short" else self.use_long
 
     async def _maybe_open_counter(
         self, filled_side: str, entries_before: int, fill_kind: str, price: float,
     ) -> None:
-        """첫 기본간격 물타기가 체결되면 반대 방향을 첫 진입 금액으로 연다.
+        """첫 손실 물타기가 체결되면 반대 방향을 첫 진입 금액으로 연다.
 
+        추격이 먼저 체결돼 진입 횟수가 늘어도, 손실 물타기가 처음이면 연다.
+        방향봉 추세·눌림·stop_reverse_on_trend 는 보지 않는다.
         이미 양쪽이 있거나, 일시정지·반대 방향 끄기·투자금 한도면 넣지 않는다.
         """
         if self._counter_busy or not self.is_active or not self._tracker or price <= 0:
@@ -1304,11 +1363,12 @@ class GridMartingaleStrategy(BaseStrategy):
             paused=bool(shared.get_state().is_paused),
             other_enabled=other_enabled,
             fill_kind=fill_kind,
-            at_base_interval=self._add_uses_base_interval(entries_before + 1),
+            at_base_interval=True,
             long_margin=self._est_margin("long", price),
             short_margin=self._est_margin("short", price),
             extra_margin=extra,
             investment=float(self.investment or 0.0),
+            adverse_before=int(self._adverse_fills.get(filled_side, 0)),
         )
         if not side:
             return
@@ -1508,12 +1568,13 @@ class GridMartingaleStrategy(BaseStrategy):
         # 평균+설정% 절반 익절 전에는 그 가격이 스탑의 바닥이다.
         # 수수료 본전만 넘긴 되돌림에는 미리 끊지 않고, 닿으면 _close_avg_exit 가 절반을 닫는다.
         # 절반을 남긴 뒤에는 바닥을 본전으로 내려 잔량을 트레일링으로 가져간다.
-        exit_px = avg_exit_price(side, avg, self.avg_exit_profit_pct)
+        exit_px = self._avg_exit_of(side)
         banked = bool(self._avg_exit_banked.get(side))
         if exit_px > 0 and price_reached_avg_exit(side, price, exit_px) and not banked:
             self._trail_hit[side] = False
             return
-        floor = eb if banked else (exit_px if exit_px > 0 else eb)
+        raw_floor = eb if banked else (exit_px if exit_px > 0 else eb)
+        floor = clamp_profit_floor(side, raw_floor, eb)
         cleared = extreme_cleared_even_break(side, peak, floor)
         if not trail_armed(move_pct, self.trail_activate_pct, stored) and not cleared:
             self._trail_hit[side] = False
@@ -1879,7 +1940,30 @@ class GridMartingaleStrategy(BaseStrategy):
         return not self._tracker or self._tracker.is_flat
 
     def _avg_exit_of(self, side: str) -> float:
-        return avg_exit_price(side, self._avg(side), self.avg_exit_profit_pct)
+        """절반을 닫았을 때 순익이 목표에 닿는 가격.
+
+        목표는 그 수량 명목의 avg_exit_profit_pct 와 min_net_profit_usdt 중 큰 값이다.
+        이미 낸 진입 수수료·펀딩과 앞으로 낼 테이커 청산 수수료를 뺀다.
+        그 가격은 순 본전보다 손실 쪽에 두지 않는다.
+        """
+        qty = self._qty(side)
+        avg = self._avg(side)
+        if side not in ("long", "short") or qty <= 0 or avg <= 0 or self.avg_exit_profit_pct <= 0:
+            return 0.0
+        if side == "long":
+            fee, funding = self._long_open_fee, self._long_funding
+        else:
+            fee, funding = self._short_open_fee, self._short_funding
+        cut = qty * _AVG_EXIT_PARTIAL
+        if cut <= 0:
+            cut = qty
+        share = min(1.0, cut / qty)
+        target = max(avg * cut * self.avg_exit_profit_pct, self.min_net_profit_usdt)
+        price = net_target_price(
+            side, avg, cut, fee * share, funding * share, self.taker_fee_rate, target,
+        )
+        eb = even_break_price(side, avg, qty, fee, funding, self.taker_fee_rate)
+        return clamp_profit_floor(side, price, eb)
 
     async def _close_avg_exit(self, price: float) -> bool:
         """평균가에서 설정 비율만큼 이익인 가격에 닿으면 그 방향의 절반을 먼저 익절한다.
@@ -1902,19 +1986,33 @@ class GridMartingaleStrategy(BaseStrategy):
             cut, why = partial_reduce_qty(qty, _AVG_EXIT_PARTIAL, self._order_qty_unit())
             if cut <= 0:
                 continue
+            net = self._slice_net(side, price, cut)
+            if net + 1e-9 < self.min_net_profit_usdt:
+                logged = self._avg_exit_wait_logged.get(side, 0.0)
+                if logged <= 0 or abs(logged - price) > max(abs(price) * 1e-4, 1e-6):
+                    self._avg_exit_wait_logged[side] = price
+                    async_logger.info(
+                        f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% "
+                        f"절반 익절 보류. 순익 {net:+.4f} 가 최소 "
+                        f"{self.min_net_profit_usdt:.4f} USDT 미만 "
+                        f"(가격 {price:.4f})",
+                        "Strategy01",
+                    )
+                continue
+            self._avg_exit_wait_logged[side] = 0.0
             if why == "partial":
                 async_logger.info(
                     f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% "
                     f"절반 익절 {cut:.6f}/{qty:.6f} "
                     f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f} "
-                    f"— 잔량은 본전·트레일링",
+                    f"순익={net:+.4f} — 잔량은 본전·트레일링",
                     "Strategy01",
                 )
             else:
                 async_logger.info(
                     f"[{self.symbol}] {side} 평균+{self.avg_exit_profit_pct * 100:.2f}% 전량 청산 "
                     f"{cut:.6f} ({_REDUCE_REASON_KO.get(why, why)}) "
-                    f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f}",
+                    f"가격={price:.4f} 평균={avg:.4f} 청산가={exit_px:.4f} 순익={net:+.4f}",
                     "Strategy01",
                 )
             await self._close_side(side, cut, price)
@@ -2426,11 +2524,12 @@ class GridMartingaleStrategy(BaseStrategy):
             paused=bool(view.paused),
             other_enabled=self.use_short if other == "short" else self.use_long,
             fill_kind="adverse",
-            at_base_interval=self._add_uses_base_interval(entries + 1),
+            at_base_interval=True,
             long_margin=self._est_margin("long", price),
             short_margin=self._est_margin("short", price),
             extra_margin=extra,
             investment=float(self.investment or 0.0),
+            adverse_before=int(self._adverse_fills.get(held, 0)),
         )
         if not side:
             return "", 0.0, 0.0
@@ -2451,7 +2550,9 @@ class GridMartingaleStrategy(BaseStrategy):
         entries = self._entries(side)
         next_n = entries + 1 if entries > 0 else (2 if self._qty(side) > 0 else 1)
         qty = self._get_lot(next_n, price) if level > 0 else 0.0
-        adv_ok = adverse_allowed(view, side, shift) and level > 0 and qty > 0
+        adv_ok = adverse_allowed(
+            view, side, shift, keep_first_loss=self._first_loss_add_due(side),
+        ) and level > 0 and qty > 0
         ch_level = self._chase_level(side)
         ch_qty = self._get_lot(max(1, entries + 1), price) if ch_level > 0 else 0.0
         ch_ok = chase_allowed(view, side, winner, shift, net_with) and ch_level > 0 and ch_qty > 0
@@ -2955,6 +3056,8 @@ class GridMartingaleStrategy(BaseStrategy):
             self.trail_activate_pct = knobs["trail_activate_pct"]
         if "avg_exit_profit_pct" in knobs:
             self.avg_exit_profit_pct = knobs["avg_exit_profit_pct"]
+        if "min_net_profit_usdt" in knobs:
+            self.min_net_profit_usdt = knobs["min_net_profit_usdt"]
         if "max_loss_pct" in knobs:
             if self._risk:
                 self._risk.max_loss_pct = knobs["max_loss_pct"]
@@ -3016,6 +3119,27 @@ class GridMartingaleStrategy(BaseStrategy):
         """호환용. 새 경로는 _sync_resting 이다."""
         self._sync_resting(price)
 
+    async def sync_after_ws_reconnect(self) -> None:
+        """시세·주문 웹소켓이 다시 붙은 뒤 포지션과 미체결을 한 번 맞춘다."""
+        if not self.is_active:
+            return
+        await self._sync_positions(force=True)
+        await self._confirm_resting_fills()
+        fn = getattr(self._rest, "fetch_open_orders", None)
+        n = 0
+        if fn is not None:
+            try:
+                raw = await fn(self.symbol)
+                n = len(raw or [])
+            except Exception as exc:
+                async_logger.warning(
+                    f"[{self.symbol}] 재연결 후 미체결 조회 실패: {exc}", "Strategy01",
+                )
+        async_logger.info(
+            f"[{self.symbol}] 재연결 직후 포지션·미체결 주문을 동기화했습니다 (미체결 {n}건)",
+            "Strategy01",
+        )
+
     async def _periodic_sync(self) -> None:
         """Bitget 포지션과 로컬 장부를 주기적으로 맞춘다 (진행 중인 추가 진입이 없을 때만)."""
         try:
@@ -3050,6 +3174,12 @@ class GridMartingaleStrategy(BaseStrategy):
                 "Strategy01",
             )
             for side in ("long", "short"):
+                kind = str(
+                    self._resting[side].get("kind") or self._pending_kind.get(side) or ""
+                )
+                # 첫 손실 물타기 지정가는 눌림이어도 남겨, 체결되면 반대를 연다.
+                if self._first_loss_add_due(side) and kind == "adverse":
+                    continue
                 if self._pending.get(side):
                     await self._cancel_resting(side)
 

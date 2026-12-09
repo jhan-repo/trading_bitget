@@ -122,8 +122,8 @@ def test_set_leverage_retries_with_both_sides_when_mode_stays_crossed() -> None:
     assert ex.mode == "isolated"
 
 
-def test_set_leverage_accepts_when_settings_stay_crossed() -> None:
-    """설정 조회가 안 바뀌어도 요청이 성공하면 주문에 모드를 실을 수 있게 통과시킨다."""
+def test_set_leverage_keeps_order_mode_when_settings_stay_crossed() -> None:
+    """계정 설정이 교차로 남아도 요청은 성공이고, 주문에 실을 모드는 격리로 기억한다."""
     r = BitgetRest("k", "s", "p", demo=True)
     ex = _LevEx()
     ex.stick_on = "never"
@@ -131,6 +131,7 @@ def test_set_leverage_accepts_when_settings_stay_crossed() -> None:
     assert asyncio.run(r.set_leverage("BTC/USDT:USDT", 3, "isolated")) is True
     assert len(ex.lev_calls) == 2
     assert ex.mode == "crossed"
+    assert r.margin_mode == "isolated"
 
 
 def test_set_leverage_crossed_single_call() -> None:

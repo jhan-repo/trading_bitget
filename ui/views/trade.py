@@ -1066,7 +1066,7 @@ def render_action() -> None:
 
         if running and actual_mm and actual_mm != entry["margin"]:
             st.caption(
-                f"거래소 마진은 {'격리' if actual_mm == 'isolated' else '교차'} → "
+                f"주문 마진은 {'격리' if actual_mm == 'isolated' else '교차'} → "
                 f"시작 시 {'격리' if entry['margin'] == 'isolated' else '교차'}로 바꿉니다."
             )
         if running and actual_lev and actual_lev != lev:

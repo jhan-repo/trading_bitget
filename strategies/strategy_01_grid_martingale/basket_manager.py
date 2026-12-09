@@ -61,8 +61,9 @@ class BasketManager:
         duration_min = (end_at - self.start_at) / 60_000
         async_logger.info(
             f"[{self.symbol}] 바스켓 #{self.basket_id} 종료 "
-            f"result={result} pnl={self.realized_pnl:.4f} "
-            f"fee={self.total_fee:.4f} duration={duration_min:.1f}min",
+            f"result={result} gross_pnl={self.realized_pnl:.4f} "
+            f"fee={self.total_fee:.4f} net_pnl={self.net_pnl:.4f} "
+            f"duration={duration_min:.1f}min",
             "BasketManager"
         )
 

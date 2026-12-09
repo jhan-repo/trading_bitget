@@ -555,7 +555,8 @@ def test_fee_breakeven_does_not_arm_a_stop_before_the_one_percent_exit() -> None
 
     asyncio.run(run())
     exit_px = strat._avg_exit_of("long")
-    assert exit_px == pytest.approx(60706.25 * 1.01)
+    # 진입 수수료와 청산 테이커를 반영하면 평균+1% 가격보다 더 위다.
+    assert exit_px > 60706.25 * 1.01
     assert 60990.0 < exit_px
     assert strat._long_stop == 0.0
     assert strat._even_break_of("long") < exit_px

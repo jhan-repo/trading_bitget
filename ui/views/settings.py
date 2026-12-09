@@ -336,11 +336,17 @@ with tab3:
         "평균가 대비 청산 (%)",
         value=float(g.get("avg_exit_profit_pct", 0.01)) * 100,
         step=0.1, min_value=0.0, max_value=20.0, format="%.2f",
-        help="첫 진입과 추가 진입 모두, 그 방향의 평균가에서 이 비율만큼 이익인 가격에 닿으면 "
-             "수량의 절반을 먼저 익절합니다. 남은 물량은 본전을 바닥으로 한 트레일링으로 추세를 따라갑니다. "
-             "절반이 최소 주문보다 작거나 잔량이 최소 이하면 그 방향은 전량으로 정리합니다. "
-             "롱은 평균보다 위, 숏은 평균보다 아래입니다. 1이면 평균의 1%입니다. 0이면 이 청산은 끕니다.",
+        help="절반을 닫았을 때의 순익(이미 낸 진입 수수료와 앞으로 낼 테이커 청산 수수료를 뺀 값)이 "
+             "그 수량 명목의 이 비율 이상이 되는 가격에 닿으면 절반을 익절합니다. "
+             "남은 물량은 수수료 본전을 바닥으로 한 트레일링으로 추세를 따라갑니다. "
+             "0이면 이 청산은 끕니다.",
     ) / 100
+    min_net_profit_usdt = st.number_input(
+        "절반 익절 최소 순익 (USDT)",
+        value=float(g.get("min_net_profit_usdt", 0.0) or 0.0),
+        step=0.1, min_value=0.0, format="%.4f",
+        help="절반 익절은 예상 순익이 이 금액 이상일 때만 실행합니다. 0이면 비율 목표만 봅니다.",
+    )
 
     if st.button("그리드 파라미터 저장"):
         cfg["grid"] = {
@@ -359,6 +365,7 @@ with tab3:
             "trail_keep_small": trail_stop_pct,
             "trail_activate_pct": trail_activate_pct,
             "avg_exit_profit_pct": avg_exit_profit_pct,
+            "min_net_profit_usdt": min_net_profit_usdt,
         }
         cfg["grid"].pop("spread_stop_threshold", None)
         save_config(cfg)

@@ -239,6 +239,20 @@ class BitgetRest:
 
     # ── 계좌 ─────────────────────────────────────────────────────────────────
 
+    async def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
+        """REST 시세. 웹소켓이 끊긴 동안 전략 틱을 대신한다."""
+        t = await self._exchange.fetch_ticker(symbol)
+        info = t.get("info") if isinstance(t.get("info"), dict) else {}
+        last = float(t.get("last") or 0)
+        return {
+            "last_price": last,
+            "mark_price": float(info.get("markPrice") or last or 0),
+            "bid": float(t.get("bid") or 0),
+            "ask": float(t.get("ask") or 0),
+            "funding_rate": float(info.get("fundingRate") or 0),
+            "ts": int(t.get("timestamp") or 0),
+        }
+
     async def fetch_balance(self) -> Dict[str, Any]:
         """USDT 잔고 조회"""
         bal = await self._exchange.fetch_balance({"type": "swap"})
@@ -540,10 +554,17 @@ class BitgetRest:
                 return False
             accepted = True
             actual = await self.fetch_margin_mode(symbol)
-            if actual in (None, mm):
+            if actual == mm or actual is None:
                 return True
-        # 심볼 설정 조회가 그대로여도 요청 자체는 통과했다. 주문에 marginMode 를 싣는다.
-        return accepted
+        # 계정 심볼 설정이 그대로여도 주문 marginMode 는 요청값으로 접수한다.
+        if accepted:
+            actual = await self.fetch_margin_mode(symbol)
+            if actual and actual != mm:
+                self._warn(
+                    f"계정 마진 설정은 {actual} 입니다. 주문은 요청한 {mm} 로 접수합니다."
+                )
+            return True
+        return False
 
     async def fetch_margin_mode(self, symbol: str) -> Optional[str]:
         """거래소에 실제로 설정된 심볼의 마진 모드('isolated'|'crossed'). 못 구하면 None."""

@@ -286,17 +286,23 @@ def first_base_adverse_fill(
     filled_side: str,
     entries_before: int,
     fill_kind: str,
-    at_base_interval: bool,
+    at_base_interval: bool = True,
+    adverse_before: int = 0,
 ) -> bool:
-    """이번 체결이 그 방향의 첫 물타기이고, 간격이 기본 간격인가.
+    """이번 체결이 그 방향의 첫 손실 물타기인가.
 
-    entries_before 는 이 체결을 반영하기 전의 진입 횟수다. 1 이면 첫 추가이다.
+    entries_before 는 이 체결 전의 진입 횟수다. 1 이상이어야 추가 체결이다.
+    adverse_before 는 그 전까지의 역방향(손실) 체결 수다. 0 이면 첫 물타기다.
+    이익 방향 추격이 먼저 체결돼 진입 횟수가 2 이상이어도, 손실 물타기가
+    한 번도 없으면 첫 물타기로 본다. 간격 확대·방향봉 추세는 보지 않는다.
+    at_base_interval 은 예전 호출 호환용이며 판정에 쓰지 않는다.
     """
+    _ = at_base_interval
     return (
         fill_kind == "adverse"
-        and at_base_interval
         and filled_side in ("long", "short")
-        and int(entries_before) == 1
+        and int(entries_before) >= 1
+        and int(adverse_before) <= 0
     )
 
 
@@ -313,14 +319,18 @@ def counter_side_on_adverse_fill(
     short_margin: float,
     extra_margin: float,
     investment: float,
+    adverse_before: int = 0,
 ) -> str:
-    """첫 기본간격 물타기 체결 때 함께 열 반대 방향. 조건이 아니면 빈 문자열.
+    """첫 손실 물타기 체결 때 함께 열 반대 방향. 조건이 아니면 빈 문자열.
 
+    방향봉 추세·눌림(pullback)·stop_reverse_on_trend 는 여기서 보지 않는다.
     이미 반대 수량이 있거나, 일시정지·반대 방향 끄기·증거금 한도 초과면 열지 않는다.
     investment 가 0 이하면 한도 검사가 없다 (다른 신규 진입과 같다).
     extra_margin 은 첫 진입 금액으로 계산한 반대 포지션 증거금이다.
     """
-    if not first_base_adverse_fill(filled_side, entries_before, fill_kind, at_base_interval):
+    if not first_base_adverse_fill(
+        filled_side, entries_before, fill_kind, at_base_interval, adverse_before,
+    ):
         return ""
     if other_qty > _QTY_EPS or paused or not other_enabled:
         return ""
@@ -391,9 +401,14 @@ def _flatten_cause(view: CycleView, both_open: bool, net_with_price: bool) -> st
     return ""
 
 
-def adverse_allowed(view: CycleView, side: str, shift_active: bool) -> bool:
-    """진 쪽 물타기 금지·눌림·한도·손실 브레이크를 한 곳에서 본다."""
-    return _adverse_ok(view, side, shift_active)
+def adverse_allowed(
+    view: CycleView, side: str, shift_active: bool, *, keep_first_loss: bool = False,
+) -> bool:
+    """진 쪽 물타기 금지·눌림·한도·손실 브레이크를 한 곳에서 본다.
+
+    keep_first_loss 이면 눌림(warning/confirmed/final)이어도 첫 손실 물타기는 막지 않는다.
+    """
+    return _adverse_ok(view, side, shift_active, keep_first_loss=keep_first_loss)
 
 
 def chase_allowed(
@@ -402,13 +417,16 @@ def chase_allowed(
     return _chase_ok(view, side, winner, shift_active, net_with)
 
 
-def _adverse_ok(view: CycleView, side: str, shift_active: bool) -> bool:
+def _adverse_ok(
+    view: CycleView, side: str, shift_active: bool, *, keep_first_loss: bool = False,
+) -> bool:
     # 양쪽이 열린 뒤에는 손실 쪽 물타기를 하지 않는다. 비중은 scale·추격이 옮긴다.
     if view.long_qty > _QTY_EPS and view.short_qty > _QTY_EPS:
         return False
     if shift_active or not view.adverse_martingale or view.paused:
         return False
-    if view.stage in ("warning", "confirmed", "final"):
+    # 첫 손실 물타기는 눌림 판정보다 앞선다. 그 체결이 반대 진입을 연다.
+    if view.stage in ("warning", "confirmed", "final") and not keep_first_loss:
         return False
     if not _enabled(view, side):
         return False
@@ -671,6 +689,7 @@ def parse_knobs(raw: Optional[dict]) -> dict:
     _f("trail_large_profit_pct", 0.0, 1.0)
     _f("trail_activate_pct", 0.0, 1.0)
     _f("avg_exit_profit_pct", 0.0, 0.2)
+    _f("min_net_profit_usdt", 0.0, 1_000_000.0)
     _f("max_loss_pct", 0.01, 1.0)
     _f("investment_usdt", 1.0, 1_000_000.0)
     _b("profit_trail")

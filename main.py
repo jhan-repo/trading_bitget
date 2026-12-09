@@ -166,6 +166,44 @@ def _build_engine_config(cfg_: dict, rest: Any, symbol: str) -> dict:
     }
 
 
+async def _ws_rest_fallback(ws: Any, rest: Any, strategy: Any, symbol: str) -> None:
+    """시세 웹소켓이 끊긴 동안 REST 로 가격·포지션을 받고, 재연결 직후 한 번 동기화한다."""
+    from core.data import market_data
+    from logger.async_logger import warning
+    last_pos = 0.0
+    while True:
+        try:
+            await asyncio.sleep(2.0)
+            if ws.market_needs_rest():
+                try:
+                    data = await rest.fetch_ticker(symbol)
+                    price = float(data.get("last_price") or 0)
+                    if price > 0:
+                        market_data.on_ticker(data)
+                        await strategy.on_ticker(price, int(time.time() * 1000))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    warning(f"시세 REST 폴백 실패: {exc}", "main")
+                now = time.monotonic()
+                if now - last_pos >= 5.0:
+                    last_pos = now
+                    try:
+                        await strategy._sync_positions(force=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        warning(f"포지션 REST 폴백 실패: {exc}", "main")
+            if ws.take_resync():
+                sync = getattr(strategy, "sync_after_ws_reconnect", None)
+                if sync is not None:
+                    await sync()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            warning(f"웹소켓 폴백 루프 오류: {exc}", "main")
+
+
 async def _balance_poller(rest: Any, interval: float = 5.0) -> None:
     """계좌 잔고를 주기적으로 조회해 공유 상태(대시보드 표시용)에 반영한다. 실패해도 계속 돈다."""
     from ui.state import update_state
@@ -338,25 +376,23 @@ async def engine_main() -> None:
         )
     await rest.set_margin_mode(symbol, margin_mode)
     lev_ok = await rest.set_leverage(symbol, leverage, margin_mode)
-    # 설정 요청이 실제로 반영됐는지 거래소 값을 다시 읽어 확인한다 (UTA 는 요청 누락 시 조용히 교차가 된다)
     actual_mm = await rest.fetch_margin_mode(symbol)
     logger.info(
-        "계정 모드: hedge · margin 요청=%s · 거래소 실제=%s · leverage=%dx",
+        "계정 모드: hedge · 주문 마진=%s · 계정 설정=%s · leverage=%dx",
         rest.margin_mode, actual_mm or "확인 불가", leverage,
     )
+    from ui.state import set_error
+    if actual_mm and actual_mm != rest.margin_mode:
+        logger.warning(
+            "계정 마진 설정은 %s 입니다. 주문은 요청한 %s 로 접수합니다.",
+            actual_mm, rest.margin_mode,
+        )
     if not lev_ok:
         warn = (f"레버리지 {leverage}x · 마진 모드 {rest.margin_mode} 설정을 거래소가 거부했습니다. "
                 "로그의 Bitget 응답을 확인하세요.")
         logger.warning("%s", warn)
-        from ui.state import set_error
         set_error(warn)
-    elif actual_mm and actual_mm != rest.margin_mode:
-        logger.warning(
-            "마진 모드 조회값은 %s 입니다. 설정 요청(%s)은 접수됐고, "
-            "주문에는 %s 를 실어 보냅니다.",
-            actual_mm, rest.margin_mode, rest.margin_mode,
-        )
-    update_state(margin_mode=actual_mm or "")
+    update_state(margin_mode=rest.margin_mode)
 
     ws = BitgetWS(
         api_key=creds["key"],
@@ -474,6 +510,7 @@ async def engine_main() -> None:
     tasks += [
         asyncio.create_task(strategy.start(), name="strategy"),
         asyncio.create_task(ws.start(), name="ws"),
+        asyncio.create_task(_ws_rest_fallback(ws, rest, strategy, symbol), name="ws_fallback"),
         asyncio.create_task(_balance_poller(rest), name="balance"),
         asyncio.create_task(
             log_worker(

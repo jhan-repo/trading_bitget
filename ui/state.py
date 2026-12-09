@@ -119,7 +119,7 @@ class SharedState:
     balance_coins: List[Dict[str, Any]] = field(default_factory=list)  # 잔고가 있는 모든 코인
     balance_updated_at: float = 0.0     # 마지막 잔고 조회 성공 시각
     balance_error: str = ""             # 잔고 조회 실패 사유 (성공하면 빈 문자열)
-    margin_mode: str = ""               # 거래소에 실제 적용된 마진 모드 isolated|crossed ('' = 확인 불가)
+    margin_mode: str = ""               # 주문에 실어 보내는 마진 모드 isolated|crossed
     leverage: int = 0                   # 적용 레버리지 (필요 증거금 안내용)
 
     # ── 엔진 상태 ─────────────────────────────

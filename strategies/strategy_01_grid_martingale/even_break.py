@@ -31,6 +31,36 @@ def price_reached_avg_exit(side: str, price: float, exit_price: float) -> bool:
     return price <= exit_price
 
 
+def net_target_price(
+    side: str,
+    avg_price: float,
+    qty: float,
+    open_fee: float,
+    funding_cost: float,
+    close_fee_rate: float,
+    target_usdt: float,
+) -> float:
+    """지금 수량을 테이커로 닫았을 때 순익이 target_usdt 가 되는 가격.
+
+    open_fee·funding_cost 는 이미 낸 비용(이 수량에 해당하는 몫).
+    close_fee_rate 는 앞으로 낼 청산 수수료(테이커). target 0 이면 순 본전이다.
+    """
+    if qty <= 0 or avg_price <= 0 or side not in ("long", "short"):
+        return 0.0
+    sunk = open_fee + funding_cost
+    rate = close_fee_rate if close_fee_rate > 0 else 0.0
+    target = target_usdt if target_usdt > 0 else 0.0
+    if side == "long":
+        denom = qty * (1.0 - rate)
+        if denom <= 0:
+            return 0.0
+        return (avg_price * qty + sunk + target) / denom
+    denom = qty * (1.0 + rate)
+    if denom <= 0:
+        return 0.0
+    return (avg_price * qty - sunk - target) / denom
+
+
 def even_break_price(
     side: str,
     avg_price: float,
@@ -39,25 +69,29 @@ def even_break_price(
     funding_cost: float,
     close_fee_rate: float,
 ) -> float:
-    """청산 수수료까지 내면 손익이 0이 되는 가격.
+    """청산 수수료까지 내면 순손익이 0이 되는 가격.
 
     funding_cost 는 그 방향이 이미 낸 펀딩(수령이면 음수).
     """
-    if qty <= 0 or avg_price <= 0:
-        return 0.0
-    sunk = open_fee + funding_cost
-    rate = close_fee_rate if close_fee_rate > 0 else 0.0
+    return net_target_price(
+        side, avg_price, qty, open_fee, funding_cost, close_fee_rate, 0.0,
+    )
+
+
+def clamp_profit_floor(side: str, price: float, even_break: float) -> float:
+    """스탑·익절 가격을 수수료 뺀 순 본전보다 손실 쪽으로 두지 않는다.
+
+    롱은 본전 이상, 숏은 본전 이하가 이익 쪽이다.
+    """
+    if side not in ("long", "short"):
+        return price
+    if price <= 0:
+        return even_break if even_break > 0 else 0.0
+    if even_break <= 0:
+        return price
     if side == "long":
-        denom = qty * (1.0 - rate)
-        if denom <= 0:
-            return 0.0
-        return (avg_price * qty + sunk) / denom
-    if side == "short":
-        denom = qty * (1.0 + rate)
-        if denom <= 0:
-            return 0.0
-        return (avg_price * qty - sunk) / denom
-    return 0.0
+        return max(price, even_break)
+    return min(price, even_break)
 
 
 def net_if_close(

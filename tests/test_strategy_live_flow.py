@@ -65,7 +65,8 @@ class FakeRest:
             exc, self.fail_next_order = self.fail_next_order, None
             raise exc
         self.calls.append({"side": side, "type": order_type, "qty": qty, "price": price,
-                           "tif": tif, "hold": hold_side, "trade": trade_side})
+                           "tif": tif, "hold": hold_side, "trade": trade_side,
+                           "margin": getattr(self, "margin_mode", "")})
         self._seq += 1
         oid = f"o{self._seq}"
         # 레벨을 통과하지 않은 post_only 는 체결하지 않고 호가에 남겨 둔다.
@@ -345,16 +346,19 @@ def test_cost_usdt_scales_notional_by_leverage_and_value_does_not(env) -> None:
 def _margin_rest(initial: str, stuck: bool = False) -> FakeRest:
     rest = FakeRest()
     rest.mode = initial
+    rest.margin_mode = initial
     rest.mm_calls = []
 
     async def fetch_margin_mode(symbol):
         return rest.mode
 
     async def set_margin_mode(symbol, mm=None):
+        rest.margin_mode = mm or rest.margin_mode
         return True
 
     async def set_leverage(symbol, lev, mm=None):
         rest.mm_calls.append((lev, mm))
+        rest.margin_mode = mm or rest.margin_mode
         if not stuck:
             rest.mode = mm
         return True
@@ -410,8 +414,8 @@ def test_entry_leverage_overrides_config(env) -> None:
     asyncio.run(scenario())
 
 
-def test_margin_readback_mismatch_still_enters_once(env) -> None:
-    """설정 조회가 교차로 남아도 레버리지 요청이 성공하면 한 번만 진입한다."""
+def test_margin_readback_mismatch_still_enters_with_requested_mode(env) -> None:
+    """계정 설정이 교차로 남아도 요청한 격리 마진으로 진입한다."""
     async def scenario() -> None:
         await db.init(str(env / "t9.db"))
         rest = _margin_rest("crossed", stuck=True)
@@ -421,8 +425,13 @@ def test_margin_readback_mismatch_still_enters_once(env) -> None:
             await _wait_for(lambda: strat.is_active and strat._awaiting_entry)
             shared.update_state(cmd_margin_mode="isolated", cmd_start_long=True)
             await _wait_for(lambda: rest.pos["long"][0] > 0)
-            assert len(rest.mm_calls) == 1
+            assert rest.mode == "crossed"
+            assert rest.margin_mode == "isolated"
+            assert rest.calls[0]["margin"] == "isolated"
             assert rest.calls[0]["trade"] == "open"
+            assert "불일치" not in (shared.get_state().last_error or "")
+            assert shared.get_state().margin_mode == "isolated"
+            assert strat.margin_mode == "isolated"
         finally:
             strat.is_active = False
             task.cancel()
